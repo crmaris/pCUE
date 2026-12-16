@@ -23,7 +23,7 @@
         </x:ArrayExtension>
     </Window.Resources>
 
-    <Grid x:Name="Main_Window" Margin="0,0,3.4,0" Height="654" VerticalAlignment="Top">
+    <Grid x:Name="Main_Window" Margin="0,0,3.4,0" Height="686" VerticalAlignment="Top">
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="51*"/>
             <ColumnDefinition Width="86*"/>
