@@ -43,7 +43,7 @@ namespace pCUE
     /// Measurement only: it never drives a fan. pCUE overlays the decoded RPM onto the assigned
     /// fan's readout and falls back to the Commander PRO's own reading when the tach signal is stale.
     /// </summary>
-    public sealed class HidTachometer : IDisposable
+    public sealed class HidTachometer : IBenchTachometer
     {
         private const int VendorId = 0x1A86;
         private const int ProductId = 0xE008;
@@ -101,7 +101,12 @@ namespace pCUE
         private volatile bool _changedSubscribed;
 
         public string Name { get { return "HID Tachometer (VID 1A86 / PID E008)"; } }
+        public string FeedbackSource { get { return ExternalFeedbackSources.HidTachometer; } }
+        public string Detail { get { return null; } }
         public bool IsConnected { get { return _connected; } }
+        // It re-arms on USB arrival but has no identity to hold on to (it takes the first meter it
+        // finds), so it reports a dropped link as disconnected, as it always has.
+        public bool IsReconnecting { get { return false; } }
         public bool BatteryLow { get { return _batteryLow; } }
         public bool HasExclusiveOwnership { get { return _connected && _ownership != null; } }
 
@@ -113,7 +118,7 @@ namespace pCUE
                     (Stopwatch.GetTimestamp() - _sampleTimestamp) * 1000.0 / Stopwatch.Frequency;
                 return new AcquisitionRpm {
                     value = _connected && age.HasValue && age >= 0 && age <= StalenessMs ? (double?)_latestRpm : null,
-                    source = "external-hid", sampleSessionId = _sampleSessionId, sampleSequence = _sampleSequence,
+                    source = ExternalFeedbackSources.HidTachometer, sampleSessionId = _sampleSessionId, sampleSequence = _sampleSequence,
                     sampleUtc = _latestRpmUtc == DateTime.MinValue ? null : _latestRpmUtc.ToString("O"),
                     sampleAgeMs = age, batteryLow = _batteryLow
                 };

@@ -20,6 +20,8 @@ namespace pCUE
         private readonly Func<bool> exclusiveTach;
         private readonly Func<int> configuredChannel;
         private readonly Func<int, string> configuredDriveMode;
+        // The tag of the external meter in use: a DC lease accepts samples only from that meter.
+        private readonly Func<string> externalFeedbackSource;
         private readonly BlockingCollection<Action> queue = new BlockingCollection<Action>();
         private readonly Thread worker;
         private readonly object hardwareOwner = new object();
@@ -38,6 +40,11 @@ namespace pCUE
         private double? targetRpm, setpoint, stableReference;
         private int? commanded, commandedHardwareRpm;
         private bool frozen, kick, hardwareRpmMode;
+        // When the current run of transitional feedback began; null while the feedback has a value.
+        private long? transitionalAt;
+        // The optical RPM Logger needs 3 s of bare hub before it may report STOP and reports once a
+        // second by default, so its start-up and coast-down gaps stay well inside this bound.
+        private const double TransitionalGapMilliseconds = 6000;
         private string phase = "Idle";
         private PwmAmbientConfirmation confirmation;
         private readonly Func<long> timestamp;
@@ -45,9 +52,10 @@ namespace pCUE
 
         public PwmAcquisitionController(IPwmAcquisitionHardware hardware, Func<AcquisitionRpm> readSample,
             Func<int, bool> contextReady, Func<bool> exclusiveTach, Func<int> configuredChannel = null, Func<long> timestamp = null, double clockFrequency = 0,
-            Func<int, string> configuredDriveMode = null)
+            Func<int, string> configuredDriveMode = null, Func<string> externalFeedbackSource = null)
         {
             this.hardware = hardware; this.readSample = readSample; this.contextReady = contextReady; this.exclusiveTach = exclusiveTach;
+            this.externalFeedbackSource = externalFeedbackSource ?? (() => ExternalFeedbackSources.HidTachometer);
             this.configuredChannel = configuredChannel ?? (() => channel);
             this.configuredDriveMode = configuredDriveMode ?? (_ => "pwm");
             this.timestamp = timestamp ?? Stopwatch.GetTimestamp; this.clockFrequency = clockFrequency > 0 ? clockFrequency : Stopwatch.Frequency;
@@ -70,6 +78,26 @@ namespace pCUE
                         mode = null;
                     result.SetResult(BuildStatus(requestedChannel, mode,
                         mode == null ? new AcquisitionRpm() : ReadFeedback(mode, requestedChannel)));
+                } catch (Exception ex) { result.SetException(ex); }
+            }); } catch (InvalidOperationException) { result.TrySetException(new ObjectDisposedException(nameof(PwmAcquisitionController))); }
+            return result.Task;
+        }
+        /// <summary>
+        /// Runs <paramref name="change"/> on the actor's own thread, and only while no lease is active,
+        /// so it can never land between a lease's feedback check and its admission. Completes false,
+        /// without running it, while a lease is active.
+        /// </summary>
+        public Task<bool> RunWhileIdleAsync(Action change)
+        {
+            var result = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (disposed) { result.SetException(new ObjectDisposedException(nameof(PwmAcquisitionController))); return result.Task; }
+            try { queue.Add(() => {
+                try {
+                    // Dispose() drains the queue: a change still waiting in it must not run then.
+                    if (disposed) { result.SetException(new ObjectDisposedException(nameof(PwmAcquisitionController))); return; }
+                    if (active) { result.SetResult(false); return; }
+                    change();
+                    result.SetResult(true);
                 } catch (Exception ex) { result.SetException(ex); }
             }); } catch (InvalidOperationException) { result.TrySetException(new ObjectDisposedException(nameof(PwmAcquisitionController))); }
             return result.Task;
@@ -159,7 +187,7 @@ namespace pCUE
                     sampleSession = sample.sampleSessionId; commanded = 0; commandedHardwareRpm = null;
                     hardwareRpmMode = false; active = true; phase = "Off"; fault = null;
                     confirmation = null; targetRpm = null; setpoint = null; frozen = false; kick = false;
-                    ResetStability(); zeroSamples = 0; zeroAt = 0; zeroSequence = -1;
+                    ResetStability(); zeroSamples = 0; zeroAt = 0; zeroSequence = -1; transitionalAt = null;
                     return token;
                 }
                 catch { hardware.ReleaseAcquisition(hardwareOwner); throw; }
@@ -299,7 +327,21 @@ namespace pCUE
                 else if (!actualDuty.HasValue || actualDuty != commanded)
                     throw new InvalidOperationException("Commander duty changed or cannot be verified.");
                 var sample = ReadFeedback(driveMode, channel);
-                if (!Fresh(sample, limits, driveMode) || sample.sampleSessionId != sampleSession) throw new InvalidOperationException("Selected RPM feedback is stale, invalid or belongs to a different connection.");
+                if (!Fresh(sample, limits, driveMode) || sample.sampleSessionId != sampleSession)
+                {
+                    if (!TransitionalGap(sample)) throw new InvalidOperationException("Selected RPM feedback is stale, invalid or belongs to a different connection.");
+                    // The deadlines keep running through a gap. Ending a kick takes a write, and a write
+                    // needs a reading, so a kick that is due to end now faults instead of lasting longer.
+                    if (kick && Milliseconds(lastWriteAt) >= limits.kickMilliseconds)
+                        throw new InvalidOperationException("The start-up kick could not end: the RPM meter had no reading yet.");
+                    if (phase == "Approaching" && Milliseconds(approachAt) > limits.approachTimeoutSeconds * 1000)
+                        throw new InvalidOperationException("The operating point could not settle within its timeout.");
+                    return;
+                }
+                // A gap seen only at its two ends (the actor was busy in between) is still bounded.
+                if (transitionalAt.HasValue && Milliseconds(transitionalAt.Value) > TransitionalGapMilliseconds)
+                    throw new InvalidOperationException("The RPM reading was missing for longer than a fan's spin-up or coast-down.");
+                transitionalAt = null;
                 if (sample.value > limits.maximumRpm) throw new InvalidOperationException("RPM exceeded the per-DUT limit.");
                 if (phase == "Off")
                 {
@@ -360,7 +402,22 @@ namespace pCUE
             catch (Exception ex) { if (active) Terminate("Fault", ex is InvalidOperationException ? ex.Message : "Fixture communication failed."); }
         }
         private void ResetStability() { stableSamples = 0; stableAt = 0; stableReference = null; lastSequence = -1; }
-        private static string FeedbackSource(string mode) { return mode == "pwm" ? "commander-internal" : mode == "dc-percent" ? "external-hid" : null; }
+        // A live meter with no value yet while the fan spins up or coasts down. Outside capture the
+        // gap is tolerated for a bounded time and earns nothing: stability and zero evidence restart,
+        // and no write can happen during it because every write needs fresh feedback.
+        private bool TransitionalGap(AcquisitionRpm sample)
+        {
+            if (frozen || sample == null || sample.transitional != true || sample.value.HasValue ||
+                sample.source != FeedbackSource(driveMode) || sample.sampleSessionId != sampleSession ||
+                !sample.sampleAgeMs.HasValue || sample.sampleAgeMs < 0 || sample.sampleAgeMs > limits.maximumSampleAgeMilliseconds)
+                return false;
+            if (!transitionalAt.HasValue) transitionalAt = timestamp();
+            if (Milliseconds(transitionalAt.Value) > TransitionalGapMilliseconds) return false;
+            ResetStability(); confirmation = null; zeroSamples = 0; zeroAt = 0;
+            if (phase == "Stable") phase = "Approaching";
+            return true;
+        }
+        private string FeedbackSource(string mode) { return mode == "pwm" ? "commander-internal" : mode == "dc-percent" ? externalFeedbackSource() : null; }
         private bool FeedbackOwned(string mode) { return mode == "pwm" ? hardware.IsConnected : mode == "dc-percent" && exclusiveTach(); }
         private AcquisitionRpm ReadFeedback(string mode, int fan)
         {
@@ -382,10 +439,16 @@ namespace pCUE
             var sample = driveMode == "pwm" ? CachedInternalSample(channel) : readSample();
             return Fresh(sample, limits, driveMode) && sample.sampleSessionId == sampleSession;
         }
-        private static bool Fresh(AcquisitionRpm sample, PwmAcquisitionLimits cfg, string mode)
+        // The HID meter has a cell, so it must positively report it healthy; the Commander and the
+        // USB-powered optical meter have none and must not claim a low one.
+        private static bool BatteryAcceptable(AcquisitionRpm sample)
+        {
+            return sample.source == ExternalFeedbackSources.HidTachometer ? sample.batteryLow == false : sample.batteryLow != true;
+        }
+        private bool Fresh(AcquisitionRpm sample, PwmAcquisitionLimits cfg, string mode)
         {
             return sample != null && sample.value.HasValue && PwmAcquisitionLimits.Finite(sample.value.Value) && sample.value >= 0 &&
-                sample.source == FeedbackSource(mode) && (mode == "pwm" ? sample.batteryLow != true : sample.batteryLow == false) && !string.IsNullOrWhiteSpace(sample.sampleSessionId) &&
+                sample.source == FeedbackSource(mode) && BatteryAcceptable(sample) && !string.IsNullOrWhiteSpace(sample.sampleSessionId) &&
                 sample.sampleSequence.HasValue && sample.sampleSequence >= 0 && sample.sampleAgeMs.HasValue &&
                 PwmAcquisitionLimits.Finite(sample.sampleAgeMs.Value) && sample.sampleAgeMs >= 0 && sample.sampleAgeMs <= cfg.maximumSampleAgeMilliseconds;
         }

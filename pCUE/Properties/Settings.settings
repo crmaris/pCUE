@@ -35,6 +35,9 @@
     <Setting Name="Tacho_Adjust" Type="System.Boolean" Scope="User">
       <Value Profile="(Default)">False</Value>
     </Setting>
+    <Setting Name="Tach_Source" Type="System.String" Scope="User">
+      <Value Profile="(Default)">ut372</Value>
+    </Setting>
     <Setting Name="Remote_Client_Host" Type="System.String" Scope="User">
       <Value Profile="(Default)" />
     </Setting>

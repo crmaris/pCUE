@@ -101,6 +101,18 @@
                     starts. This also stops the iCUE services, exactly as the Open button does.
                     <LineBreak/>• <Bold>BATT LOW</Bold> - replace the meter's battery. A flat battery makes
                     it drift and then stop, which will stall a hold that depends on it.
+                    <LineBreak/>• <Bold>Source</Bold> - which meter feeds the panel: the handheld
+                    <Bold>UT372</Bold>, or the <Bold>Optical (RPM Logger)</Bold> board, a small USB board
+                    whose sensor reads a mark on the fan hub. Switching stops any hold and leaves the new
+                    meter disconnected. The line beside it shows the board's id, its marks per revolution
+                    (PPR) and its status. A wrong PPR scales every reading, so check it. <Bold>NOSIG</Bold>
+                    means no reading: the sensor is unplugged or off target, or the board has not yet seen
+                    the fan stop. With the board's default edge setting (a white mark on a dark hub), let the
+                    fan coast to a standstill with the mark away from the sensor: after 3 s of bare hub the
+                    board reports <Bold>STOP</Bold>, a real stop. <Bold>WAIT</Bold> (spinning up) and
+                    <Bold>LATE</Bold> (slowing down) show as no signal too. If the board is unplugged
+                    the panel shows <Bold>Reconnecting</Bold> and waits for that same board;
+                    <Bold>Disconnect</Bold> gives up on it.
                 </TextBlock>
                 <TextBlock Style="{StaticResource P}">
                     The status line shows the loop working: <Bold>Ramping</Bold>, then

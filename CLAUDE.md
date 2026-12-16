@@ -1,5 +1,77 @@
 # pCUE — handover (canonical)
 
+## 2026-12-16 — RPM Logger optical tachometer as a second bench meter; Cooling controllers button visible again, 1.7.5
+
+Owner: "include the new tachometer in pcue", then "talk to Faganas app man / to find the new tacho". The Faganas
+ATX12V and New Tachometers App sessions identified it: the **RPM Logger** (Seeed XIAO RP2350 + Grove RPR-220
+reflective sensor, firmware 1.3.3, repo `E:\All projects\RPM Logger`, crmaris/RPM-Logger; its README "Serial
+protocol" section is the spec). Ported from Faganas 12VO's `FanSpeedBoard*`.
+
+- **One contract for both meters:** `pCUE/Tachometer/IBenchTachometer.cs`. `HidTachometer` (UT372) implements it
+  unchanged in behaviour; `OpticalTachometer` + `Tachometer/RpmLogger/{RpmLoggerProtocol,RpmLoggerDiscovery,
+  RpmLoggerSerialPort}.cs` is new. The panel's **Source** selector (`Tach_Source` setting, default `ut372`) swaps
+  `MainWindow.bench_tach`; the new meter starts disconnected and any hold stops. Remote: `POST /tach/source?value=
+  ut372|optical` (answers within 5 s with the real outcome), status `tachometer.source/detail/reconnecting`; CLI
+  `pcue tach source <ut372|optical>`. Linux refuses `optical` (Windows-only for now).
+- **Read-only towards the board.** It sends only `ID?` and `CFG?`. SETID/PPR/EDGE/RATE/PMBUS write the board's
+  flash, which the Faganas apps share, so they are never sent. Discovery is WMI `Win32_PnPEntity` (Ports) with the
+  exact VID 2886 PID list; no other COM port is ever opened, never at 1200 baud (that reboots it into UF2).
+  The `ID?` handshake is mandatory: an unflashed XIAO shares the VID/PID, answers `ERR` and prints a fake 0.0.
+- **A missing reading is never 0, nor an older value.** Only `OK` (> 0) and `STOP` (exactly 0) carry a value; a line
+  whose status and value disagree is rejected. Reads use only the newest report, fresh for min(3 x interval, 3 s).
+  WAIT (spinning up) and LATE (slowing) are reported to the acquisition actor as `transitional` samples
+  (`AcquisitionRpm.transitional`, additive in the status JSON). No battery (`batteryLow = null`).
+- **Several boards:** the one with PMBus off is chosen; if any candidate is busy or silent, none is (it could be
+  the optical one). After a drop it shows **Reconnecting** and waits for the same board by unique id;
+  **Disconnect** gives up. A restart (sequence or uptime going backwards) starts a new sample session.
+- **Acquisition:** `PwmAcquisitionController` takes the selected meter's tag (`external-hid` / `xiao-optical`,
+  `ExternalFeedbackSources`) for DC leases; one meter's samples never pass for the other's. The swap runs on the
+  actor thread through `RunWhileIdleAsync`, so it cannot land between a lease's feedback check and its admission,
+  and is refused while a lease is active (and when still queued at shutdown). Hold starts and tach connect/
+  disconnect are refused while a swap is pending.
+- **Transitional gaps in acquisition:** `Tick()` tolerates a `transitional` sample from the selected meter and
+  session for at most 6 s (`TransitionalGapMilliseconds`), outside capture only, earning nothing: stability and
+  zero evidence restart, Stable drops to Approaching, and no write can happen because writes need fresh feedback.
+  Admission, target, freeze and ambient confirmation still need a valued fresh sample. The kick and approach
+  deadlines keep running through a gap: a kick due to end during one faults to zero (ending it takes a write,
+  which needs a reading), and a gap seen only at its two ends is still held to 6 s. HID and Commander samples
+  never set the flag, so their behaviour is unchanged.
+- **Not validated against a reference instrument or on a real fan.** Treat the optical reading as unvalidated
+  hardware support until it has been compared with the UT372 on the bench.
+- **Cooling controllers button was invisible since 1.6.9** (`10b372d`, 1 October): it sat at the root grid's
+  bottom edge (top 654, grid height 654) and was clipped, so the CORE/XT/OCTO/LINK panel had no entry point. The
+  layout CI skips bounds checks by design, so it never caught it. Fixed in its own commit (grid 654 -> 686), then
+  moved down with the new Source row (button top 680, grid 712, window 756). Verified by rendering.
+- **Reviews:** three read-only Codex passes (gpt-6.3-astra, xhigh). The first found 7 high and 8 medium issues;
+  the second showed that keeping the last reading through WAIT/LATE could admit a lease on a stale zero, plus
+  swap/hold, shutdown and event-ordering races; the third confirmed those closed and found the kick/approach
+  deadlines skipped during a gap and the 6 s bound unchecked on the next reading. All fixed. Not changed, by
+  decision: hold steering from a repeated reading (the UT372 refreshes only every ~1.9 s, same behaviour, defaults
+  tuned for it); a post-release status may pair the finished lease with the newly selected meter (a swap is
+  impossible during a lease); a line buffered through a >1 s worker stall gets a fresh timestamp (needs a stalled
+  process with the link open, and every write still needs continuously fresh feedback); a 100 ms WAIT between two
+  actor polls is not seen (no meter is sampled faster than the actor polls).
+- **For Noise Auto Testing (not changed here, NAT's own work):** (1) NAT rejects a null RPM at once during approach
+  and coast-down (`RemoteFanFixture.cs`, `FanStopEvidencePolicy.cs`) and its contract has no `transitional` field
+  (`FanContracts.cs`), so an optical DC run through pCUE will still abort at the first WAIT/LATE until NAT reads
+  `rpm.transitional`. (2) `FanRemoteAdapter.ParseLegacy` (`FanRemoteAdapter.cs:423`) labels any assigned pCUE
+  tachometer `external-hid`; it should read `tachometer.source`. NAT's protected path already accepts `xiao-optical`.
+
+Validation (local, no hardware): full `scripts/Invoke-LocalCI.ps1 -NoPack` on a hidden desktop passed on the final
+code — build with the four-warning baseline, tachometer/hold 27/27 (14 optical), acquisition 71/71 (12 new), remote
+protocol incl. `/tach/source`, CLI e2e, layout 18 + 121 controls with no overlaps, sync and cooling interlocks. The
+optical and acquisition suites also passed three times in a row each. Linux build 0 warnings, lock file unchanged.
+
+One Release pack auto-bumped FileVersion 1.7.4 -> **1.7.5** (AssemblyVersion stays 1.1.0.0). Unsigned:
+- `artifacts/pCUE_1.7.5_setup.exe` 2,682,739 bytes, SHA256 `9E3C4440C6D5C53761539EB266615A19080BBF06BB91530F17B45E5FE43E5805`
+- `artifacts/pCUE_1.7.5_portable.zip` 735,291 bytes, SHA256 `B5721C44868C9F2E35BF1114A6D8C5AB4353966387F5F18EB6B7457A02509E89`
+- staged `pCUE.exe` SHA256 `804C94BAC4E34800F9D1A55AB9FD3A3E26D56C17DC6E3204F602382BE6191C3E`
+
+Both sidecars match and the seven ZIP entries equal the clean stage. Evidence (local, git-ignored):
+`artifacts/validation-1.7.5/{local-ci.log,pack.log,packaged-validation.log,codex-review-1..3.md}`. Linux packages
+stay at 1.7.4 (the optical meter is Windows-only). Nothing was installed and no hardware was touched; the bench was
+off. Publication (GitHub release, `apps.pcue` feed) is recorded in the entry that follows once verified.
+
 ## 2026-10-08 — 1.7.4 Windows/Linux publication and live feeds verified
 
 Source PR **#39** merged into `master` as
@@ -832,7 +904,13 @@ hardware or another pCUE PC and mirror/control it live. Requires admin (manifest
   wrong-device / not-found outcomes), serialized reads/writes, status-byte checking, per-channel
   `_lastCommandedDuty` tracking (only updated on ACCEPTED writes).
 - `CorsairLightingProtocolConstants.cs` — Commander PRO HID command bytes.
-- `Tachometer/HidTachometer.cs` — external bench tachometer driver (see session log).
+- `Tachometer/IBenchTachometer.cs` — the contract every external RPM meter implements; the display
+  override, RPM hold and acquisition actor read the meter only through it. `MainWindow.bench_tach`
+  is volatile and swapped by the panel's **Source** selector (`Tach_Source` setting).
+- `Tachometer/HidTachometer.cs` — handheld USB-HID meter (UT372, VID 1A86 / PID E008).
+- `Tachometer/OpticalTachometer.cs` + `Tachometer/RpmLogger/` — the RPM Logger optical tachometer
+  (Seeed XIAO RP2350, USB CDC, VID 2886), ported from Faganas 12VO's `FanSpeedBoard*`. Spec: the
+  "Serial protocol" section of `E:\All projects\RPM Logger\README.md`. See the 2026-12-16 entry.
 - `Remote/PcueRemoteModels.cs` — protocol-v2 typed status/action/discovery contract.
 - `Remote/PcueRemoteClient.cs` — embedded HTTP/SSE client, command serialization, discovery, and
   automatic reconnect. It is part of pCUE; the PowerShell CLI is not a GUI dependency.
@@ -888,8 +966,8 @@ from the Fan Control Application's `FanRpmController` (step-based proportional: 
 from target, fine step when near — deliberately not an aggressive PID).
 
 **Feedback source is whatever is live.** `ReadHeldFanRpm(channel)` checks the assigned bench
-tachometer directly at control-read time, then falls back to a separately cached fresh Commander
-reading. Display-cache timestamps cannot extend the external reading's lifetime. So one loop covers both a fan with no usable tach wire
+tachometer (whichever meter **Source** selects) directly at control-read time, then falls back to a
+separately cached fresh Commander reading. Display-cache timestamps cannot extend the external reading's lifetime. So one loop covers both a fan with no usable tach wire
 and a 3-pin fan the Commander can read but won't regulate. It refuses to start with no feedback
 rather than running blind.
 

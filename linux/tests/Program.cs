@@ -163,7 +163,7 @@ static class Tests
         public string ApplyFanSetpoints(int[] values) => throw new Exception("Selected control used all-fan endpoint");
         public string StopHold() => null; public string SetCommanderOpen(bool open) => null;
         public string SetCpuMonitoring(bool on) => null; public string SetTachConnected(bool on) => null;
-        public string SetTachAssignment(int fan) => null; public string ResetStats() => null;
+        public string SetTachAssignment(int fan) => null; public string SetTachSource(string source) => null; public string ResetStats() => null;
         public string SetAverageValues(bool on) => null; public string SetAutoStart(bool on) => null;
         public string SetAutoConnect(bool on) => null; public string SetTachoAdjust(bool on) => null;
         public string KillIcue() => null; public object GetHoldConfig() => new { tolerance = 20 };

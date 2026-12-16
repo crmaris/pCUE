@@ -59,12 +59,27 @@ namespace pCUE
         public double average { get; set; }
     }
 
+    /// <summary>Values of <see cref="PcueTachometerStatus.source"/> and of POST /tach/source.</summary>
+    public static class PcueTachSources
+    {
+        /// <summary>The handheld USB-HID meter (VID 1A86 / PID E008).</summary>
+        public const string Hid = "ut372";
+        /// <summary>The RPM Logger optical tachometer (Seeed XIAO RP2350, USB VID 2886).</summary>
+        public const string Optical = "optical";
+    }
+
     public sealed class PcueTachometerStatus
     {
         public bool connected { get; set; }
+        /// <summary>The link is down and the meter is waiting for the same device to come back.</summary>
+        public bool reconnecting { get; set; }
         public double? rpm { get; set; }
         public bool batteryLow { get; set; }
         public int? assignedFan { get; set; }
+        /// <summary>The meter behind the panel; null from an older pCUE, which only had the HID meter.</summary>
+        public string source { get; set; }
+        /// <summary>Identity and live status of the meter, or null.</summary>
+        public string detail { get; set; }
     }
 
     public sealed class PcueHoldStatus

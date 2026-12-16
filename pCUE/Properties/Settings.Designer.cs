@@ -157,6 +157,18 @@ namespace pCUE.Properties {
 
         [global::System.Configuration.UserScopedSettingAttribute()]
         [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
+        [global::System.Configuration.DefaultSettingValueAttribute("ut372")]
+        public string Tach_Source {
+            get {
+                return ((string)(this["Tach_Source"]));
+            }
+            set {
+                this["Tach_Source"] = value;
+            }
+        }
+
+        [global::System.Configuration.UserScopedSettingAttribute()]
+        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
         [global::System.Configuration.DefaultSettingValueAttribute("")]
         public string Remote_Client_Host {
             get {

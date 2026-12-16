@@ -206,8 +206,12 @@ function Show-Status($s) {
     }
 
     $t = $s.tachometer
-    $tachState = 'not connected'
-    if ($t.connected) { $tachState = 'connected' }
+    # A pCUE older than the source selector reports none: it only had the HID meter.
+    $tachSource = 'ut372'
+    if ($t.source) { $tachSource = $t.source }
+    $tachState = "$tachSource not connected"
+    if ($t.connected) { $tachState = "$tachSource connected" }
+    elseif ($t.reconnecting) { $tachState = "$tachSource reconnecting" }
     $tachRpm = ''
     if ($null -ne $t.rpm) { $tachRpm = "  $($t.rpm) rpm" }
     $tachFan = '  (unassigned)'
@@ -218,6 +222,7 @@ function Show-Status($s) {
 
     Write-Host ''
     Write-Host ("  Tach:  {0}{1}{2}{3}" -f $tachState, $tachRpm, $tachFan, $batt) -ForegroundColor $battColour
+    if ($t.detail) { Write-Host ("         {0}" -f $t.detail) -ForegroundColor DarkGray }
 
     $h = $s.hold
     $holdFan = ''
@@ -276,6 +281,7 @@ pCUE CLI - every command
   Hardware
     open | close               connect / disconnect the Commander PRO
     tach <connect|disconnect>
+    tach source <ut372|optical>  which meter feeds the tachometer panel
     assign <fan|none>          which fan the tachometer measures
     cpu <on|off>               CPU monitoring
     average <on|off>           show running average instead of minimum
@@ -416,9 +422,16 @@ pCUE CLI - every command
     }
 
     'tach' {
-        Need 1 'tach <connect|disconnect>'
+        Need 1 'tach <connect|disconnect|source <ut372|optical>>'
         $a = $Rest[0].ToLowerInvariant()
-        if ($a -notin @('connect', 'disconnect')) { Die 'tach takes connect or disconnect.' $EXIT_USAGE }
+        if ($a -eq 'source') {
+            Need 2 'tach source <ut372|optical>'
+            $meter = $Rest[1].ToLowerInvariant()
+            if ($meter -notin @('ut372', 'optical')) { Die 'tach source takes ut372 or optical.' $EXIT_USAGE }
+            Out-Result (Invoke-Api ('/tach/source?value=' + $meter) 'Post')
+            break
+        }
+        if ($a -notin @('connect', 'disconnect')) { Die 'tach takes connect, disconnect or source.' $EXIT_USAGE }
         Out-Result (Invoke-Api ('/tach/' + $a + '?x=1') 'Post')
         break
     }

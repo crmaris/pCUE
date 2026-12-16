@@ -80,6 +80,7 @@
     </Reference>
     <Reference Include="System" />
     <Reference Include="System.Data" />
+    <Reference Include="System.Management" />
     <Reference Include="System.Net.Http" />
     <Reference Include="System.Security" />
     <Reference Include="System.Web.Extensions" />
@@ -136,6 +137,11 @@
     <Compile Include="Remote\RemoteControlServer.cs" />
     <Compile Include="Tachometer\HidTachometer.cs" />
     <Compile Include="Tachometer\BenchTachometerOwnership.cs" />
+    <Compile Include="Tachometer\IBenchTachometer.cs" />
+    <Compile Include="Tachometer\OpticalTachometer.cs" />
+    <Compile Include="Tachometer\RpmLogger\RpmLoggerDiscovery.cs" />
+    <Compile Include="Tachometer\RpmLogger\RpmLoggerProtocol.cs" />
+    <Compile Include="Tachometer\RpmLogger\RpmLoggerSerialPort.cs" />
     <Compile Include="Updates\AppUpdateService.cs" />
     <Compile Include="HelpWindow.xaml.cs">
       <DependentUpon>HelpWindow.xaml</DependentUpon>

@@ -99,6 +99,8 @@ public sealed class LinuxTarget : IRemoteControlTarget, IDisposable
         if (Holding || fan < 0 || fan > 6) throw new ArgumentException("Stop hold and choose None or fan 1–6.");
         tachFan = fan;
     });
+    public string SetTachSource(string source) => source == PcueTachSources.Hid
+        ? null : "Linux supports only the UT372 USB-HID tachometer; the optical RPM Logger is Windows-only for now.";
     public string SetCpuMonitoring(bool on) { cpuMonitoring = on; return null; }
     public string ResetStats() => Command(() => { foreach (var s in stats) s.Reset(); });
     public string SetAverageValues(bool on) => "Linux displays current RPM and its separate Min/Max/Avg columns.";
@@ -139,7 +141,7 @@ public sealed class LinuxTarget : IRemoteControlTarget, IDisposable
                 app = "pCUE", protocolVersion = 2, machine = Environment.MachineName, version = Program.Version,
                 updatedUtc = DateTime.UtcNow.ToString("O"), commander = new() { connected = commander.IsConnected, firmware = commander.FirmwareVersion },
                 fans = fans, cpu = cpuMonitoring ? sensors.Read() : new() { temperature = "N/A", mhz = "N/A", load = "N/A" },
-                tachometer = new() { connected = tach.IsConnected, rpm = tach.ReadRpm(), batteryLow = tach.BatteryLow, assignedFan = tachFan == 0 ? null : tachFan },
+                tachometer = new() { connected = tach.IsConnected, rpm = tach.ReadRpm(), batteryLow = tach.BatteryLow, assignedFan = tachFan == 0 ? null : tachFan, source = PcueTachSources.Hid },
                 hold = new() { running = Holding, status = hold?.Status.ToString() ?? "Idle", fan = Holding ? holdFan : null, duty = Holding ? hold.CurrentDuty : null, dutySource = Holding ? "tracked" : "unknown" },
                 settings = new()
             };

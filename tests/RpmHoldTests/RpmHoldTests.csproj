@@ -14,12 +14,19 @@
   <ItemGroup>
     <Reference Include="System" />
     <Reference Include="System.Core" />
+    <Reference Include="System.Management" />
     <Reference Include="HidSharp">
       <HintPath>..\..\packages\HidSharp.2.1.0\lib\net35\HidSharp.dll</HintPath>
     </Reference>
     <Compile Include="Program.cs" />
+    <Compile Include="OpticalTachometerTests.cs" />
+    <Compile Include="..\..\pCUE\Tachometer\OpticalTachometer.cs" Link="OpticalTachometer.cs" />
+    <Compile Include="..\..\pCUE\Tachometer\RpmLogger\RpmLoggerDiscovery.cs" Link="RpmLoggerDiscovery.cs" />
+    <Compile Include="..\..\pCUE\Tachometer\RpmLogger\RpmLoggerProtocol.cs" Link="RpmLoggerProtocol.cs" />
+    <Compile Include="..\..\pCUE\Tachometer\RpmLogger\RpmLoggerSerialPort.cs" Link="RpmLoggerSerialPort.cs" />
     <Compile Include="..\..\pCUE\Control\FanRpmHoldController.cs" Link="FanRpmHoldController.cs" />
     <Compile Include="..\..\pCUE\Tachometer\HidTachometer.cs" Link="HidTachometer.cs" />
+    <Compile Include="..\..\pCUE\Tachometer\IBenchTachometer.cs" Link="IBenchTachometer.cs" />
     <Compile Include="..\..\pCUE\Tachometer\BenchTachometerOwnership.cs" Link="BenchTachometerOwnership.cs" />
     <Compile Include="..\..\pCUE\Control\PwmAcquisitionModels.cs" Link="PwmAcquisitionModels.cs" />
     <Compile Include="..\..\pCUE\Diagnostics\AppLog.cs" Link="AppLog.cs" />

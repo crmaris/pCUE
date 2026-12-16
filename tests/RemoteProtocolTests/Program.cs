@@ -92,6 +92,8 @@ namespace pCUE.RemoteProtocolTests
                 await Ok(client.SetCpuMonitoringAsync(true));
                 await Ok(client.SetTachConnectedAsync(true));
                 await Ok(client.SetTachAssignmentAsync(4));
+                PcueApiActionResponse sourced = await client.SetTachSourceAsync(PcueTachSources.Optical);
+                Assert(sourced.ok && sourced.status?.tachometer?.source == PcueTachSources.Optical, "tach source route and status");
                 await Ok(client.SetAverageValuesAsync(true));
                 await Ok(client.SetAutoStartAsync(true));
                 await Ok(client.SetAutoConnectAsync(true));
@@ -101,7 +103,7 @@ namespace pCUE.RemoteProtocolTests
 
                 Assert(target.CommanderOpen, "Commander route");
                 Assert(target.CpuMonitoring, "CPU route");
-                Assert(target.TachConnected && target.TachAssignment == 4, "tach routes");
+                Assert(target.TachConnected && target.TachAssignment == 4 && target.TachSource == PcueTachSources.Optical, "tach routes");
                 Assert(target.AverageValues && target.AutoStart && target.AutoConnect && target.TachoAdjust,
                        "remote settings routes");
                 Assert(target.ResetCount == 1 && target.KillCount == 1, "reset and kill routes");
@@ -331,6 +333,7 @@ namespace pCUE.RemoteProtocolTests
             public bool CpuMonitoring { get; private set; }
             public bool TachConnected { get; private set; }
             public int TachAssignment { get; private set; }
+            public string TachSource { get; private set; } = PcueTachSources.Hid;
             public bool AverageValues { get; private set; }
             public bool AutoStart { get; private set; }
             public bool AutoConnect { get; private set; }
@@ -375,6 +378,7 @@ namespace pCUE.RemoteProtocolTests
                         rpm = TachConnected ? (double?)1234 : null,
                         batteryLow = false,
                         assignedFan = TachAssignment == 0 ? (int?)null : TachAssignment,
+                        source = TachSource,
                     },
                     hold = new PcueHoldStatus
                     {
@@ -411,6 +415,7 @@ namespace pCUE.RemoteProtocolTests
             public string SetCpuMonitoring(bool on) { CpuMonitoring = on; return null; }
             public string SetTachConnected(bool connected) { TachConnected = connected; return null; }
             public string SetTachAssignment(int fan) { TachAssignment = fan; return null; }
+            public string SetTachSource(string source) { TachSource = source; return null; }
             public string ResetStats() { ResetCount++; return null; }
             public string SetAverageValues(bool on) { AverageValues = on; return null; }
             public string SetAutoStart(bool on) { AutoStart = on; return null; }

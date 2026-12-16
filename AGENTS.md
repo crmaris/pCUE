@@ -11,7 +11,10 @@ Most critical facts (full detail in `CLAUDE.md`):
 - **AssemblyVersion stays 1.1.0.0; AssemblyFileVersion auto-bumps on every _Release_ build** (inline
   MSBuild task) — don't hand-edit it. C# 12 on .NET Framework 4.8 (no nullable-reference annotations).
 - Fan numeric box: **≤100 = PWM power %** (whole-percent only, hardware limit), **>100 = fixed RPM**.
-- External bench tachometer (VID 0x1A86/PID 0xE008) support lives in `pCUE/Tachometer/HidTachometer.cs`.
+- External bench tachometers implement `pCUE/Tachometer/IBenchTachometer.cs`: the handheld USB-HID meter
+  (VID 0x1A86/PID 0xE008, `HidTachometer.cs`) and the RPM Logger optical tachometer (XIAO RP2350, VID 0x2886,
+  `OpticalTachometer.cs` + `Tachometer/RpmLogger/`). pCUE never writes the optical board's settings: it sends
+  only `ID?` and `CFG?`.
 - CORE/XT live in the separate cooling panel and shared MIT driver. Read COOLING-CONTROLLERS.md and shared/README.md; keep source and conformance hashes identical across Light/full/Case Tests. These new paths are experimental, percentage-only, and must not expand/replace the Commander PRO six-channel acquisition/remote contract. Run scripts/Invoke-LocalCI.ps1 -NoPack before a single release pack.
 
 Owner correction: scheduled workspace cleanup is retired. Clean only scratch created in this session; do not age-prune existing owner material or recreate scheduled deletion. The historical section below is superseded.

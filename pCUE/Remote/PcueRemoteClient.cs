@@ -112,6 +112,9 @@ namespace pCUE
         public Task<PcueApiActionResponse> SetTachAssignmentAsync(int fan) =>
             PostAsync("tach/assign?fan=" + fan, null);
 
+        public Task<PcueApiActionResponse> SetTachSourceAsync(string source) =>
+            PostAsync("tach/source?value=" + Uri.EscapeDataString(source), null);
+
         public Task<PcueApiActionResponse> StopHoldAsync() => PostAsync("hold/stop", null);
         public Task<PcueApiActionResponse> ResetStatsAsync() => PostAsync("reset", null);
         public Task<PcueApiActionResponse> KillIcueAsync() => PostAsync("system/kill-icue", null);

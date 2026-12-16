@@ -25,6 +25,7 @@
     <Compile Include="../pCUE/Control/PwmAcquisitionModels.cs" Link="Shared/PwmAcquisitionModels.cs" />
     <Compile Include="../pCUE/Control/FanRpmHoldController.cs" Link="Shared/FanRpmHoldController.cs" />
     <Compile Include="../pCUE/Tachometer/HidTachometer.cs" Link="Shared/HidTachometer.cs" />
+    <Compile Include="../pCUE/Tachometer/IBenchTachometer.cs" Link="Shared/IBenchTachometer.cs" />
     <Compile Include="../pCUE/Tachometer/BenchTachometerOwnership.cs" Link="Shared/BenchTachometerOwnership.cs" />
     <Compile Include="../pCUE/Remote/PcueRemoteModels.cs" Link="Shared/PcueRemoteModels.cs" />
     <Compile Include="../pCUE/Remote/PcueRemoteClient.cs" Link="Shared/PcueRemoteClient.cs" />
