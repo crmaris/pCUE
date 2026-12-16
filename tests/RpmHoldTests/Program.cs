@@ -28,6 +28,19 @@ internal static class Program
         Check("running configuration is isolated", ConfigIsolation);
         Check("invalid configuration is rejected before writes", InvalidConfig);
         Check("tach decode is culture-independent and invalid frames expire", Decode);
+        Check("optical protocol: OK and STOP carry values, every other status is missing", OpticalTachometerTests.ProtocolReadings);
+        Check("optical protocol rejects malformed, PMBus and unflashed-board lines", OpticalTachometerTests.ProtocolRejects);
+        Check("optical discovery takes only unambiguous VID 2886 logger ports", OpticalTachometerTests.Discovery);
+        Check("optical tachometer reads a board and sends only ID? and CFG?", OpticalTachometerTests.ReadsAndOnlyQueries);
+        Check("optical reads only the newest report; WAIT/LATE are transitional, never an old value", OpticalTachometerTests.StrictReadings);
+        Check("optical readings expire within 3 s and repeated sequences are ignored", OpticalTachometerTests.StaleAndRepeated);
+        Check("optical reports buffered before the session are discarded", OpticalTachometerTests.DiscardsBufferedLines);
+        Check("optical board that fails its flush is released", OpticalTachometerTests.DiscardFailureReleasesBoard);
+        Check("optical tachometer refuses an unflashed or silent board, with the right reason", OpticalTachometerTests.RefusesUnflashedBoard);
+        Check("optical tachometer picks the PMBus-off board, refuses ambiguity and busy candidates", OpticalTachometerTests.ChoosesAmongBoards);
+        Check("optical board restart reattaches the same board, by id, with a new session", OpticalTachometerTests.RestartReattachesSameBoard);
+        Check("optical sequence restart ends the session and Disconnect ends the wait", OpticalTachometerTests.SequenceRestartAndGivingUp);
+        Check("optical restart that repeats a sequence number is not taken as a duplicate", OpticalTachometerTests.RestartRepeatingASequence);
         Console.WriteLine($"RPM hold tests: {checks - failures}/{checks} passed (no hardware opened).");
         return failures == 0 ? 0 : 1;
     }
@@ -46,7 +59,7 @@ internal static class Program
         TimeoutMs = 1000, RpmFilterWindow = 1, MaxInvalidRpmSamples = 3
     };
 
-    private static void Assert(bool condition, string message)
+    internal static void Assert(bool condition, string message)
     { if (!condition) throw new Exception(message); }
 
     private static void Finish(FanRpmHoldController controller, Task loop)

@@ -26,8 +26,44 @@ never reaches it** — the Commander reads 0 RPM for the channel, so its own fix
 feedback to close the loop on. (Separately, the Commander only regulates by RPM on **4-pin/PWM**
 channels; on a 3-pin/DC channel it offers a fixed percentage only.)
 
-pCUE works around this by closing the loop itself, using an **external handheld tachometer** as the
-missing sensor: it trims the fan's power up or down until the meter reads the RPM you asked for.
+pCUE works around this by closing the loop itself, using an **external tachometer** as the missing
+sensor: it trims the fan's power up or down until the meter reads the RPM you asked for. Two meters
+are supported; pick one with **Source** in the tachometer panel.
+
+### Optical tachometer (RPM Logger)
+
+The lab's own optical tachometer: a Seeed XIAO RP2350 board with a reflective sensor that reads a
+mark on the fan hub, running the **RPM Logger** firmware 1.3.x (repository `crmaris/RPM-Logger`,
+whose README is the protocol specification). It appears as a USB serial port, VID `0x2886`.
+
+- pCUE opens **only** ports whose USB identity is one of the XIAO RP2350 IDs, never any other COM
+  port, so lab instruments on the same PC are never written to. It always uses 115200 baud.
+- A board must answer `ID?` with its identity before anything it sends is trusted. An unflashed
+  board on the same IDs is refused with a message saying to flash the firmware.
+- **pCUE never changes the board's settings.** It sends only the `ID?` and `CFG?` queries; station,
+  marks per revolution (`PPR`), edge and rate are set with the board's own tools, because they are
+  stored in its flash and other lab applications share the board.
+- The line beside **Source** shows the board's id, port, `PPR`, firmware and live status. **Check
+  the `PPR`:** a wrong value scales every reading. "station not set" means the board's station
+  number was never set, which is also what a board that lost its settings reports.
+- Only `OK` (a measured speed) and `STOP` (a proven stop) carry a reading, and a missing reading is
+  never shown as 0 or replaced by an older one. `WAIT` (a fan spinning up), `LATE` (a fan slowing
+  down), `NOSIG`, `NOISY` and `IRREG` all show as no signal. An acoustic acquisition tolerates a
+  `WAIT`/`LATE` gap of up to 6 s while it approaches a point or waits for a stop, earning no
+  stability for it, and never during a capture.
+- A stopped fan reads `NOSIG` until the board has seen it stop. With the default `EDGE F` (white
+  mark on a dark hub), run the fan and let it coast to a standstill with the mark away from the
+  sensor: after 3 s of bare hub the board reports `STOP`. With `EDGE R` it can never confirm a stop.
+- With several boards attached, pCUE uses the one with PMBus off (the others are reading server
+  PSUs for the Faganas apps), and refuses if any board is busy or does not answer, since that one
+  could be the optical board. After an unplug it shows **Reconnecting** and waits for the same board
+  by its id; **Disconnect** gives up on it.
+- Windows only for now; the Linux build supports the handheld meter.
+
+The optical reading has **not yet been validated against a reference instrument**: compare it with
+the handheld meter before relying on it.
+
+### Handheld meter (UT372, USB-HID)
 
 **The meter is a USB-HID digital tachometer that enumerates as VID `0x1A86` / PID `0xE008`** — a
 CH340-class HID bridge. pCUE reads its display data directly (the same 7-segment frame format the
@@ -79,6 +115,7 @@ pcue watch                       # the same, refreshing
 pcue duty 2 45                   # fan 2 to 45% power   (duty all 30 does every fan)
 pcue mode 2 4pin                 # auto | 3pin | 4pin | disconnect
 pcue hold 2 1200                 # closed-loop hold at 1200 RPM
+pcue tach source optical         # use the RPM Logger optical tachometer (ut372 = handheld meter)
 pcue config tolerance 15         # tune the hold loop live
 pcue log 200                     # recent diagnostics
 pcue shot main ui.png            # PNG of the running UI

@@ -104,10 +104,15 @@ namespace pCUE
         Slider[] Fan_Slider;
         ComboBox[] Fan_Mode_Controls;
 
-        //External bench tachometer (USB-HID, VID 0x1A86 / PID 0xE008). Connected on demand from the
-        //Tachometer panel. When assigned to a fan channel it overrides that fan's displayed RPM with
-        //the tach reading; when the tach signal is stale/lost it falls back to the Commander PRO value.
-        HidTachometer bench_tach;
+        //External bench tachometer: the USB-HID meter (VID 0x1A86 / PID 0xE008) or the RPM Logger
+        //optical tachometer, chosen in the Tachometer panel and connected on demand there. When
+        //assigned to a fan channel it overrides that fan's displayed RPM with the tach reading; when
+        //the tach signal is stale/lost it falls back to the Commander PRO value. Volatile because
+        //the poll loop and the UI read it while a source change swaps it on the acquisition actor's
+        //thread (see SwitchTachSourceAsync).
+        volatile IBenchTachometer bench_tach;
+        bool tachSourceSwitching;   //a meter swap is waiting for the acquisition actor
+        bool tachSourceShowing;     //the selector is being moved by code, not by the operator
         volatile int tachAssignedChannel = -1;   // -1 = None; 0..5 = Fan #1..#6
         //So the low-battery dialog appears once per connection instead of every 500 ms tick.
         bool tachBatteryWarned = false;
@@ -133,6 +138,7 @@ namespace pCUE
         bool restoringAcquisitionMode;
         private bool AcquisitionLeased { get { return acquisition != null && acquisition.IsLeased; } }
         private const string AcquisitionBusy = "An acoustic acquisition owns this fixture. Cancel or release its lease first.";
+        private const string TachSwitchPending = "The tachometer source is changing; try again in a moment.";
 
         //What to open at when the fan is stopped: there is nothing to measure, and nothing to
         //step away from, until it breaks away.
@@ -219,7 +225,7 @@ namespace pCUE
             catch (Exception ex) { Debug.WriteLine("pCUE: LibreHardwareMonitor open failed: " + ex.Message); }
 
             //External bench tachometer - created here, opened only when the user clicks Connect.
-            bench_tach = new HidTachometer();
+            bench_tach = CreateTachometer(Properties.Settings.Default.Tach_Source);
             bench_tach.ConnectionChanged += Bench_Tach_ConnectionChanged;
             acquisition = new PwmAcquisitionController(commander, () => bench_tach.ReadAcquisitionSample(),
                 fan => fan >= 1 && fan <= 6 &&
@@ -229,7 +235,8 @@ namespace pCUE
                 () => bench_tach.HasExclusiveOwnership, () => tachAssignedChannel + 1,
                 configuredDriveMode: fan => fan < 1 || fan > 6 ? null :
                     Volatile.Read(ref acquisitionFanModes[fan - 1]) == 1 ? "dc-percent" :
-                    Volatile.Read(ref acquisitionFanModes[fan - 1]) == 2 ? "pwm" : null);
+                    Volatile.Read(ref acquisitionFanModes[fan - 1]) == 2 ? "pwm" : null,
+                externalFeedbackSource: () => bench_tach.FeedbackSource);
             //The live RPM readout is refreshed by Update_Tach_Panel() on the 500 ms UI timer, so
             //the panel and the fan column agree on what "fresh" means.
 
@@ -540,13 +547,16 @@ namespace pCUE
                             //Commander PRO reading with the tach's RPM when it is fresh; if the tach
                             //signal is stale/lost (ReadRpm() == null) keep the Commander value.
                             int tachCh = tachAssignedChannel;
-                            if (tachCh >= 0 && tachCh < 6 && bench_tach != null && bench_tach.IsConnected)
+                            IBenchTachometer tach = bench_tach;
+                            if (tachCh >= 0 && tachCh < 6 && tach != null && tach.IsConnected)
                             {
-                                double? tachRpm = bench_tach.ReadRpm();
+                                double? tachRpm = tach.ReadRpm();
                                 if (tachRpm.HasValue) rpms[tachCh] = (int)Math.Round(tachRpm.Value);
                             }
 
-                            //Publish for the closed-loop RPM hold (post-tach-override values).
+                            //Publish the displayed values (post-tach-override) for the fan columns and
+                            //the status reply. The RPM hold does not read these: it reads the meter
+                            //directly and falls back to latestCommanderRpm.
                             lock (fanRpmLock)
                             {
                                 Array.Copy(rpms, latestFanRpm, 6);
@@ -1391,9 +1401,15 @@ namespace pCUE
         public PcueStatusSnapshot GetStatus()
         {
             // HID/tach reads stay off the UI thread; only WPF controls are fetched inside InvokeOnUi.
-            double? tachRpm = bench_tach != null && bench_tach.IsConnected ? bench_tach.ReadRpm() : null;
-            bool tachConnected = bench_tach != null && bench_tach.IsConnected;
-            bool tachBattery = bench_tach != null && bench_tach.BatteryLow;
+            // One meter reference for the whole snapshot, so a concurrent source change cannot pair
+            // one meter's reading with the other's identity.
+            IBenchTachometer tach = bench_tach;
+            bool tachConnected = tach != null && tach.IsConnected;
+            double? tachRpm = tachConnected ? tach.ReadRpm() : null;
+            bool tachReconnecting = tach != null && tach.IsReconnecting;
+            bool tachBattery = tach != null && tach.BatteryLow;
+            string tachSource = SourceOf(tach);
+            string tachDetail = tach?.Detail;
             int tachAssigned = tachAssignedChannel;
             int? holdDuty;
             string dutySource;
@@ -1497,9 +1513,12 @@ namespace pCUE
                     tachometer = new PcueTachometerStatus
                     {
                         connected = tachConnected,
+                        reconnecting = tachReconnecting,
                         rpm = tachRpmSnapshot,              // null = stale or no signal
                         batteryLow = tachBattery,
                         assignedFan = tachAssigned >= 0 ? (int?)(tachAssigned + 1) : null,
+                        source = tachSource,
+                        detail = tachDetail,
                     },
                     hold = new PcueHoldStatus
                     {
@@ -1637,6 +1656,8 @@ namespace pCUE
             InvokeOnUi(new Action(delegate
             {
                 if (rpmHold != null && rpmHold.IsRunning) { result = "A hold is already running; stop it first."; return; }
+                //Before anything below changes the assignment, the checkbox or the setpoint.
+                if (tachSourceSwitching) { result = TachSwitchPending; return; }
                 Tach_Fan_Assign.SelectedIndex = fan;          // index 0 is "None"
                 Tacho_Adjust_CheckBox.IsChecked = true;       // keep the UI honest about what is driving
                 Fan_Numeric_Boxes[fan - 1].Value = (uint)rpm; // the fan's own box is the setpoint now
@@ -1842,11 +1863,13 @@ namespace pCUE
             {
                 InvokeOnUi(new Action(delegate
                 {
-                    if (bench_tach == null) { result = "Tachometer driver not available."; return; }
-                    if (connected == bench_tach.IsConnected) return;
+                    if (tachSourceSwitching) { result = TachSwitchPending; return; }
+                    IBenchTachometer tach = bench_tach;
                     try
                     {
-                        if (connected) bench_tach.Connect(); else bench_tach.Disconnect();
+                        //Disconnect always runs: it also ends a wait for a dropped meter to come back.
+                        if (!connected) tach.Disconnect();
+                        else if (!tach.IsConnected) tach.Connect();
                     }
                     catch (Exception ex) { result = ex.Message; }
                 }));
@@ -1861,6 +1884,19 @@ namespace pCUE
             if (fan < 0 || fan > 6) return "fan must be 0 (none) or 1-6.";
             InvokeOnUi(new Action(delegate { Tach_Fan_Assign.SelectedIndex = fan; }));
             return null;
+        }
+
+        public string SetTachSource(string source)
+        {
+            if (TachSourceIndex(source) < 0) return "source must be " + PcueTachSources.Hid + " or " + PcueTachSources.Optical + ".";
+            Task<string> switching = null;
+            try { InvokeOnUi(new Action(delegate { switching = SwitchTachSourceAsync(source); })); }
+            catch (TimeoutException) { return "UI busy; try again."; }
+            //Waited for here, on the HTTP worker thread: the switch finishes on the UI thread, and the
+            //caller is told what actually happened rather than that a request was queued. The wait
+            //ends before the embedded client's own 7 s timeout, so the caller always gets an answer.
+            return switching.Wait(5000) ? switching.Result
+                : "The tachometer change is still in progress; read /status for the source it ends on.";
         }
 
         public string ResetStats()
@@ -1974,13 +2010,12 @@ namespace pCUE
                 SetStatus(Corsair_Commander_Connected ? "● Connected" : "● Disconnected",
                           Corsair_Commander_Connected ? System.Windows.Media.Brushes.Lime
                                                      : System.Windows.Media.Brushes.Gainsboro);
-                bool localTachConnected = bench_tach != null && bench_tach.IsConnected;
-                Tach_Connect_Button.Content = localTachConnected ? "Disconnect" : "Connect Tach";
-                Tach_Status_Label.Text = localTachConnected ? "● Connected" : "● Disconnected";
-                Tach_Status_Label.Foreground = localTachConnected
-                    ? System.Windows.Media.Brushes.Lime : System.Windows.Media.Brushes.Gainsboro;
+                IBenchTachometer localTach = bench_tach;
+                ShowTachConnection(localTach.IsConnected, localTach.IsReconnecting);
                 Tach_RPM_Readout.Text = "----";
                 Tach_Battery_Label.Visibility = Visibility.Collapsed;
+                ShowTachSource(LocalTachSource);
+                ShowTachDetail(null);
                 Hold_Status_Label.Text = savedLocalHoldDisplay ?? "";
 
                 if (localUiStateSaved)
@@ -2050,6 +2085,7 @@ namespace pCUE
             Start_CPU_data.IsEnabled = enabled;
             Tach_Connect_Button.IsEnabled = enabled;
             Tach_Fan_Assign.IsEnabled = enabled;
+            Tach_Source_Combo.IsEnabled = enabled;
             Reset_Button.IsEnabled = enabled;
             Kill_iCUE_services.IsEnabled = enabled;
             AVG_values.IsEnabled = enabled;
@@ -2203,10 +2239,7 @@ namespace pCUE
                     if (!remoteSetpointDirty[ch]) Fan_Numeric_Boxes[ch].Value = (uint)Math.Max(0, fan.setpoint);
                 }
 
-                Tach_Connect_Button.Content = snapshot.tachometer.connected ? "Disconnect" : "Connect Tach";
-                Tach_Status_Label.Text = snapshot.tachometer.connected ? "● Connected" : "● Disconnected";
-                Tach_Status_Label.Foreground = snapshot.tachometer.connected
-                    ? System.Windows.Media.Brushes.Lime : System.Windows.Media.Brushes.Gainsboro;
+                ShowTachConnection(snapshot.tachometer.connected, snapshot.tachometer.reconnecting);
                 Tach_RPM_Readout.Text = !snapshot.tachometer.connected ? "----"
                     : snapshot.tachometer.rpm.HasValue ? Math.Round(snapshot.tachometer.rpm.Value).ToString()
                     : "no signal";
@@ -2215,6 +2248,8 @@ namespace pCUE
                 Tach_Battery_Label.Visibility = snapshot.tachometer.batteryLow
                     ? Visibility.Visible : Visibility.Collapsed;
                 Tach_Fan_Assign.SelectedIndex = snapshot.tachometer.assignedFan ?? 0;
+                ShowTachSource(snapshot.tachometer.source ?? PcueTachSources.Hid);
+                ShowTachDetail(snapshot.tachometer.detail);
 
                 Hold_Status_Label.Text = !string.IsNullOrWhiteSpace(snapshot.hold.display)
                     ? snapshot.hold.display
@@ -2517,6 +2552,8 @@ namespace pCUE
         private void StartRpmHoldCore(int channel, double targetRpm)
         {
             if (AcquisitionLeased) { SetHoldStatus(AcquisitionBusy, UpdateAlertBrush); return; }
+            //A hold started now would read the meter that is about to be replaced.
+            if (tachSourceSwitching) { SetHoldStatus(TachSwitchPending, UpdateAlertBrush); return; }
             if (channel < 0 || channel > 5) { SetHoldStatus("Pick a fan first.", UpdateAlertBrush); return; }
             if (!Corsair_Commander_Connected) { SetHoldStatus("Open the Commander PRO first.", UpdateAlertBrush); return; }
 
@@ -2798,7 +2835,114 @@ namespace pCUE
         }
         #endregion
 
-        #region Bench Tachometer (external USB-HID)
+        #region Bench Tachometer (USB-HID meter or RPM Logger optical tachometer)
+        private static IBenchTachometer CreateTachometer(string source) =>
+            source == PcueTachSources.Optical ? new OpticalTachometer() : (IBenchTachometer)new HidTachometer();
+
+        private static string SourceOf(IBenchTachometer tach) =>
+            tach is OpticalTachometer ? PcueTachSources.Optical : PcueTachSources.Hid;
+
+        private string LocalTachSource => SourceOf(bench_tach);
+
+        //Selector index of a source value: 0 = the HID meter, 1 = optical, -1 = not a source.
+        private static int TachSourceIndex(string source) =>
+            source == PcueTachSources.Optical ? 1 : source == PcueTachSources.Hid ? 0 : -1;
+
+        //Choose which meter feeds the panel. Read from the sender so the SelectionChanged raised
+        //during XAML initialisation, before the tachometer exists, is ignored safely.
+        private async void Tach_Source_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            string source = ((ComboBox)sender).SelectedIndex == 1 ? PcueTachSources.Optical : PcueTachSources.Hid;
+            if (remoteSnapshotApplying || tachSourceShowing || bench_tach == null) return;
+            if (IsRemoteMode)
+            {
+                if (!remoteClient.IsConnected) { SetRemoteClientError("Remote pCUE is not connected."); return; }
+                PcueApiActionResponse result = await remoteClient.SetTachSourceAsync(source);
+                ShowRemoteActionResult(result);
+                //Shown at once rather than left to the next snapshot, which may never come if the link
+                //dropped with the request.
+                if (result == null || !result.ok)
+                    ShowTachSource(lastRemoteSnapshot?.tachometer?.source ?? PcueTachSources.Hid);
+                return;
+            }
+
+            string refused = await SwitchTachSourceAsync(source);
+            if (refused == null) return;
+            ShowTachSource(LocalTachSource);
+            SetHoldStatus(refused, UpdateAlertBrush);
+        }
+
+        //Moves the selector without treating the move as a request.
+        private void ShowTachSource(string source)
+        {
+            tachSourceShowing = true;
+            try { Tach_Source_Combo.SelectedIndex = TachSourceIndex(source); }
+            finally { tachSourceShowing = false; }
+        }
+
+        //Swaps the meter behind the panel; returns why it was refused, or null. The new meter starts
+        //disconnected: connecting is the operator's explicit step, as at start-up. A running hold
+        //stops, because its feedback is about to change identity.
+        private async Task<string> SwitchTachSourceAsync(string source)
+        {
+            if (tachSourceSwitching) return TachSwitchPending;
+            if (source == LocalTachSource) return null;
+            //Refused before the hold is stopped; the actor below is what actually decides.
+            if (AcquisitionLeased) return AcquisitionBusy;
+            tachSourceSwitching = true;
+            try
+            {
+                StopRpmHold("tachometer source changed");
+                IBenchTachometer next = CreateTachometer(source);
+                IBenchTachometer previous = null;
+                //Swapped on the acquisition actor's own thread, which also admits leases, so a lease can
+                //never be admitted against one meter and then read the other.
+                bool swapped;
+                try { swapped = await acquisition.RunWhileIdleAsync(() => { previous = bench_tach; bench_tach = next; }); }
+                catch (ObjectDisposedException) { swapped = false; }
+                if (!swapped)
+                {
+                    next.Dispose();
+                    return AcquisitionBusy;
+                }
+
+                previous.ConnectionChanged -= Bench_Tach_ConnectionChanged;
+                previous.Dispose();
+                next.ConnectionChanged += Bench_Tach_ConnectionChanged;
+                //The HID meter's low-battery latch must not carry over to a meter without a battery.
+                tachBatteryWarned = false;
+                tachBatteryLowSeen = false;
+                Bench_Tach_ConnectionChanged(next, false);
+                ShowTachSource(source);
+                AppLog.Info("Tachometer source: " + next.Name + ".");
+                try
+                {
+                    Properties.Settings.Default.Tach_Source = source;
+                    Properties.Settings.Default.Save();
+                }
+                catch (Exception ex) { AppLog.Warn("Could not save the tachometer source: " + ex.Message); }
+                return null;
+            }
+            finally { tachSourceSwitching = false; }
+        }
+
+        //While a meter waits for its device to come back the button offers Disconnect, which is the
+        //one way to give up on that device.
+        private void ShowTachConnection(bool connected, bool reconnecting)
+        {
+            Tach_Connect_Button.Content = connected || reconnecting ? "Disconnect" : "Connect Tach";
+            //Same wording and colours as the Commander PRO status line above; yellow while waiting.
+            Tach_Status_Label.Text = connected ? "● Connected" : reconnecting ? "● Reconnecting" : "● Disconnected";
+            Tach_Status_Label.Foreground = connected ? System.Windows.Media.Brushes.Lime
+                : reconnecting ? UpdateAlertBrush : System.Windows.Media.Brushes.Gainsboro;
+        }
+
+        private void ShowTachDetail(string detail)
+        {
+            Tach_Detail_Label.Text = detail ?? "";
+            Tach_Detail_Label.ToolTip = string.IsNullOrEmpty(detail) ? null : detail;
+        }
+
         //Connect / disconnect the external bench tachometer.
         private async void Tach_Connect_Button_Click(object sender, RoutedEventArgs e)
         {
@@ -2806,17 +2950,20 @@ namespace pCUE
             if (IsRemoteMode)
             {
                 if (!remoteClient.IsConnected) { SetRemoteClientError("Remote pCUE is not connected."); return; }
-                bool connected = lastRemoteSnapshot?.tachometer?.connected == true;
-                ShowRemoteActionResult(await remoteClient.SetTachConnectedAsync(!connected),
-                                       connected ? "Remote tachometer disconnected" : "Remote tachometer connected");
+                //A remote meter waiting for its device shows Disconnect, so the click must give up on it.
+                PcueTachometerStatus remoteTach = lastRemoteSnapshot?.tachometer;
+                bool active = remoteTach != null && (remoteTach.connected || remoteTach.reconnecting);
+                ShowRemoteActionResult(await remoteClient.SetTachConnectedAsync(!active),
+                                       active ? "Remote tachometer disconnected" : "Remote tachometer connected");
                 return;
             }
 
-            if (bench_tach == null) return;
+            if (tachSourceSwitching) { SetHoldStatus(TachSwitchPending, UpdateAlertBrush); return; }
+            IBenchTachometer tach = bench_tach;
             try
             {
-                if (!bench_tach.IsConnected) bench_tach.Connect();   //ConnectionChanged updates the UI
-                else bench_tach.Disconnect();
+                if (!tach.IsConnected && !tach.IsReconnecting) tach.Connect();   //ConnectionChanged updates the UI
+                else tach.Disconnect();
             }
             catch (Exception ex)
             {
@@ -2852,16 +2999,17 @@ namespace pCUE
         }
 
         //Refresh the tach panel from the SAME freshness rule the fan column uses (ReadRpm() returns
-        //null once a reading is older than StalenessMs). Driven by the 500 ms UI timer rather than
-        //the driver's ReadingChanged event, because that event only fires on a successful decode:
-        //a tachometer that is still enumerated but has stopped sending frames (auto power-off,
-        //blocked beam) would otherwise leave the last RPM on screen forever, contradicting the fan
-        //column and inviting the operator to record a dead instrument's reading.
+        //null once the meter's reading is no longer fresh). Driven by the 500 ms UI timer rather than
+        //a driver event, because a meter that is still attached but has stopped sending (auto
+        //power-off, blocked beam) raises none: the last RPM would stay on screen forever,
+        //contradicting the fan column and inviting the operator to record a dead instrument's reading.
         private void Update_Tach_Panel()
         {
-            if (bench_tach == null || Tach_RPM_Readout == null) return;
+            IBenchTachometer tach = bench_tach;
+            if (tach == null || Tach_RPM_Readout == null) return;
+            ShowTachDetail(tach.Detail);
 
-            if (!bench_tach.IsConnected)
+            if (!tach.IsConnected)
             {
                 Tach_RPM_Readout.Text = "----";
                 Tach_Battery_Label.Visibility = Visibility.Collapsed;
@@ -2871,7 +3019,7 @@ namespace pCUE
                 return;
             }
 
-            double? rpm = bench_tach.ReadRpm();
+            double? rpm = tach.ReadRpm();
             if (rpm.HasValue)
             {
                 Tach_RPM_Readout.Text = Math.Round(rpm.Value).ToString();
@@ -2887,7 +3035,7 @@ namespace pCUE
             //Battery state is shown whenever the meter is connected, INDEPENDENT of whether a
             //reading is fresh. Tying it to a fresh reading hid the warning in exactly the case
             //that matters: a battery flat enough to stop the meter sending frames.
-            bool low = bench_tach.BatteryLow;
+            bool low = tach.BatteryLow;
             if (low) tachBatteryLowSeen = true;
             Tach_Battery_Label.Visibility = tachBatteryLowSeen ? Visibility.Visible : Visibility.Collapsed;
 
@@ -2900,6 +3048,8 @@ namespace pCUE
                 //here would stall the UI timer that drives the whole panel.
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
+                    //The source may have changed while this waited: warn only about the meter in use.
+                    if (tach != bench_tach) return;
                     MessageBox.Show(
                         "The bench tachometer reports a LOW BATTERY.\n\n" +
                         "Replace it before trusting these readings - a flat battery makes the meter " +
@@ -2913,21 +3063,20 @@ namespace pCUE
             //Disconnecting the meter re-arms it, so fresh cells still get a fresh warning.
         }
 
-        //Connection state -> update the button caption and status line.
+        //Connection state -> update the button caption and status line. Taken from the meter when the
+        //update runs, not from the event: events from its worker thread can queue up, and a late one
+        //from a meter that has since been swapped out must not touch the panel at all.
         private void Bench_Tach_ConnectionChanged(object sender, bool connected)
         {
+            var tach = (IBenchTachometer)sender;
             try
             {
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
-                    if (IsRemoteMode) return;
-                    Tach_Connect_Button.Content = connected ? "Disconnect" : "Connect Tach";
-                    //Same wording and colours as the Commander PRO status line above.
-                    Tach_Status_Label.Text = connected ? "● Connected" : "● Disconnected";
-                    Tach_Status_Label.Foreground = connected
-                        ? System.Windows.Media.Brushes.Lime
-                        : System.Windows.Media.Brushes.Gainsboro;
-                    if (!connected)
+                    if (IsRemoteMode || tach != bench_tach) return;
+                    bool live = tach.IsConnected;
+                    ShowTachConnection(live, tach.IsReconnecting);
+                    if (!live)
                     {
                         Tach_RPM_Readout.Text = "----";
                         Tach_RPM_Readout.Foreground = UpdateInfoBrush;

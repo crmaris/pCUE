@@ -64,6 +64,89 @@ internal static class Program
                 Check(f.Send("release").ok && f.Hardware.Duty==0);
             }
         });
+        Test("three-pin acquisition runs on the optical tachometer it is configured for", () => {
+            using(var f=new Fixture()) { f.ExternalSource=f.SampleSource=ExternalFeedbackSources.OpticalTachometer; f.NoBattery=true; f.Sample(0,0);
+                f.ConfiguredMode=f.Hardware.DriveMode="dc-percent"; f.LeaseRequest.driveMode="dc-percent";
+                f.Stable(); Check(f.Send("freeze").ok && f.Controller.Status.rpm.source==ExternalFeedbackSources.OpticalTachometer);
+                Check(new JavaScriptSerializer().Serialize(f.Controller.Status).Contains("\"feedbackSource\":\"xiao-optical\""));
+                Check(f.Send("release").ok && f.Hardware.Duty==0); }
+        });
+        Test("one external meter never passes for the other", () => {
+            using(var f=new Fixture()) { f.SampleSource=ExternalFeedbackSources.OpticalTachometer; f.NoBattery=true; f.Sample(0,0);
+                f.ConfiguredMode=f.Hardware.DriveMode="dc-percent"; f.LeaseRequest.driveMode="dc-percent";
+                Check(!f.Lease().ok && f.Hardware.Writes.Count==0, "optical samples while the HID meter is expected"); }
+            using(var f=new Fixture()) { f.ExternalSource=ExternalFeedbackSources.OpticalTachometer;
+                f.ConfiguredMode=f.Hardware.DriveMode="dc-percent"; f.LeaseRequest.driveMode="dc-percent";
+                Check(!f.Lease().ok && f.Hardware.Writes.Count==0, "HID samples while the optical meter is expected"); }
+        });
+        Test("a meter swap runs on the actor only while no lease is active", () => {
+            using(var f=new Fixture()) { bool ran=false;
+                Check(f.Controller.RunWhileIdleAsync(()=>ran=true).Result && ran, "idle swap refused");
+                Check(f.Lease().ok); ran=false;
+                Check(!f.Controller.RunWhileIdleAsync(()=>ran=true).Result && !ran, "swap ran during a lease");
+                Check(f.Send("release").ok);
+                Check(f.Controller.RunWhileIdleAsync(()=>ran=true).Result && ran, "swap refused after release"); }
+        });
+        Test("a meter swap still queued at shutdown never runs", () => {
+            using(var f=new Fixture()) { var gate=new ManualResetEventSlim(); bool ran=false;
+                var blocker=f.Controller.RunWhileIdleAsync(()=>gate.Wait());
+                var queued=f.Controller.RunWhileIdleAsync(()=>ran=true);
+                var disposing=Task.Run(()=>f.Controller.Dispose());
+                Thread.Sleep(200); gate.Set();
+                Check(disposing.Wait(5000) && blocker.Result, "shutdown did not finish");
+                Check(!ran && queued.IsFaulted && queued.Exception.InnerException is ObjectDisposedException, "a queued swap ran during shutdown"); }
+        });
+        Test("a spin-up or coast-down gap never admits a lease", () => {
+            using(var f=Fixture.OpticalDc()) { f.Transitional(0);
+                Check(!f.Lease().ok && f.Hardware.Writes.Count==0, "a gap passed for a genuine zero"); }
+        });
+        Test("a bounded spin-up gap pauses an approach without faulting or earning stability", () => {
+            using(var f=Fixture.OpticalDc()) {
+                Check(f.Lease().ok); Check(f.Target(10).ok); int writes=f.Hardware.Writes.Count;
+                f.Transitional(500); f.Renew(); Check(!f.WaitPhase("Fault",400), "a spin-up gap faulted the approach");
+                f.Transitional(5500); f.Renew(); Check(!f.WaitPhase("Fault",400), "a gap inside the bound faulted the approach");
+                Check(f.Controller.Status.phase=="Approaching" && f.Hardware.Writes.Count==writes, "the gap earned stability or a write");
+                long t=5500; bool stable=false;
+                for(int i=0;i<12 && !stable;i++) { t+=500; f.Advance(t,1000); stable=f.WaitPhase("Stable",1000); }
+                Check(stable, "the approach did not resume after the gap");
+                Check(f.Send("release").ok && f.Hardware.Duty==0); }
+        });
+        Test("a gap longer than its bound ends the lease at zero", () => {
+            using(var f=Fixture.OpticalDc()) {
+                Check(f.Lease().ok); Check(f.Target(10).ok);
+                f.Transitional(500); f.Renew(); Check(!f.WaitPhase("Fault",400));
+                f.Transitional(7000); f.Renew(); Check(f.WaitPhase("Fault",3000) && f.Hardware.Duty==0, "an unbounded gap was tolerated"); }
+        });
+        Test("a gap seen only at its two ends is still bounded", () => {
+            using(var f=Fixture.OpticalDc()) {
+                Check(f.Lease().ok); Check(f.Target(10).ok);
+                f.Transitional(500); f.Renew(); Check(!f.WaitPhase("Fault",400));
+                f.Advance(7000,1000); Check(f.WaitPhase("Fault",3000) && f.Hardware.Duty==0, "a reading after an overlong gap excused it"); }
+        });
+        Test("a kick due to end during a gap ends the lease at zero instead of lasting", () => {
+            using(var f=Fixture.OpticalDc()) { f.LeaseRequest.limits.kickSetpoint=40; f.LeaseRequest.limits.kickMilliseconds=1000;
+                Check(f.Lease().ok); Check(f.Target(10).ok);
+                f.Transitional(500); f.Renew(); Check(!f.WaitPhase("Fault",400), "a gap inside the kick faulted");
+                f.Transitional(1200); f.Renew(); Check(f.WaitPhase("Fault",3000) && f.Hardware.Duty==0, "the kick outlasted its duration"); }
+        });
+        Test("a gap during capture ends the lease at zero", () => {
+            using(var f=Fixture.OpticalDc()) {
+                f.Stable(); Check(f.Send("freeze").ok);
+                f.Transitional(20000); f.Renew(); Check(f.WaitPhase("Fault",3000) && f.Hardware.Duty==0, "a gap during capture was tolerated"); }
+        });
+        Test("a coast-down gap restarts the zero evidence for ambient", () => {
+            using(var f=Fixture.OpticalDc()) {
+                Check(f.Lease().ok); f.Advance(500,0);
+                f.Transitional(1000); f.Renew(); Check(!f.WaitPhase("Fault",400), "a coast-down gap faulted the lease");
+                f.Advance(1500,0); f.Advance(2000,0);
+                Check(!f.Confirm().ok, "zero evidence from before the gap was kept");
+                f.Advance(2600,0); Check(f.Confirm().ok, "fresh zero evidence after the gap was refused"); }
+        });
+        Test("a battery-less meter cannot report a low battery", () => {
+            using(var f=new Fixture()) { f.ExternalSource=f.SampleSource=ExternalFeedbackSources.OpticalTachometer;
+                f.ConfiguredMode=f.Hardware.DriveMode="dc-percent"; f.LeaseRequest.driveMode="dc-percent"; f.Sample(0,0,0,true);
+                Check(!f.Lease().ok && f.Hardware.Writes.Count==0); }
+        });
         Test("three-pin RPM target is software percent control", () => {
             using(var f=new Fixture()) {
                 f.ConfiguredMode=f.Hardware.DriveMode="dc-percent"; f.LeaseRequest.driveMode="dc-percent"; Check(f.Lease().ok);
@@ -366,6 +449,7 @@ internal static class Program
     sealed class Fixture : IDisposable
     {
         public long Clock; public bool Exclusive=true, Context=true, FailExternal; public int ExternalReads; public string Session="session-one", ConfiguredMode="pwm"; long sequence;
+        public string ExternalSource=ExternalFeedbackSources.HidTachometer, SampleSource=ExternalFeedbackSources.HidTachometer; public bool NoBattery;
         AcquisitionRpm sample; string token;
         public readonly FakeHardware Hardware=new FakeHardware();
         public readonly PwmAcquisitionController Controller;
@@ -381,9 +465,16 @@ internal static class Program
                 return new AcquisitionRpm { value=s.value, source="commander-internal", sampleSessionId=s.sampleSessionId,
                     sampleSequence=s.sampleSequence,sampleUtc=s.sampleUtc,sampleAgeMs=s.sampleAgeMs,batteryLow=null };
             };
-            Controller=new PwmAcquisitionController(Hardware,()=> { Interlocked.Increment(ref ExternalReads); if(FailExternal)throw new InvalidOperationException("External tachometer unavailable"); return Volatile.Read(ref sample); },c=>Context&&c==2,()=>Exclusive,()=>2,()=>Interlocked.Read(ref Clock),1000,c=>ConfiguredMode);
+            Controller=new PwmAcquisitionController(Hardware,()=> { Interlocked.Increment(ref ExternalReads); if(FailExternal)throw new InvalidOperationException("External tachometer unavailable"); return Volatile.Read(ref sample); },c=>Context&&c==2,()=>Exclusive,()=>2,()=>Interlocked.Read(ref Clock),1000,c=>ConfiguredMode,()=>ExternalSource);
         }
-        public void Sample(long time,double rpm,double age=0,bool battery=false) { Interlocked.Exchange(ref Clock,time); Volatile.Write(ref sample,new AcquisitionRpm { value=rpm,sampleSessionId=Session,sampleSequence=Interlocked.Increment(ref sequence),sampleAgeMs=age,batteryLow=battery,sampleUtc=DateTime.UtcNow.ToString("O") }); }
+        public void Sample(long time,double rpm,double age=0,bool battery=false) { Interlocked.Exchange(ref Clock,time); Volatile.Write(ref sample,new AcquisitionRpm { value=rpm,source=SampleSource,sampleSessionId=Session,sampleSequence=Interlocked.Increment(ref sequence),sampleAgeMs=age,batteryLow=NoBattery?(bool?)null:battery,sampleUtc=DateTime.UtcNow.ToString("O") }); }
+        // The optical meter's WAIT/LATE: live, a new report, but no value.
+        public void Transitional(long time) { Interlocked.Exchange(ref Clock,time); Volatile.Write(ref sample,new AcquisitionRpm { value=null,transitional=true,source=SampleSource,sampleSessionId=Session,sampleSequence=Interlocked.Increment(ref sequence),sampleAgeMs=0,batteryLow=null,sampleUtc=DateTime.UtcNow.ToString("O") }); }
+        // A three-pin fan read by the optical meter.
+        public static Fixture OpticalDc() {
+            var f=new Fixture(); f.ExternalSource=f.SampleSource=ExternalFeedbackSources.OpticalTachometer; f.NoBattery=true; f.Sample(0,0);
+            f.ConfiguredMode=f.Hardware.DriveMode="dc-percent"; f.LeaseRequest.driveMode="dc-percent"; return f;
+        }
         public PwmAcquisitionResponse Lease() { var r=Controller.ExecuteAsync("lease",LeaseRequest).Result; token=r.leaseToken; return r; }
         public PwmAcquisitionRequest Request() { return new PwmAcquisitionRequest { operationId=LeaseRequest.operationId,leaseToken=token,leaseSeconds=120 }; }
         public PwmAcquisitionResponse Send(string action) { return Controller.ExecuteAsync(action,Request()).Result; }

@@ -50,6 +50,9 @@ namespace pCUE
         /// <summary>Assign the tachometer to a fan (1-6), or 0 for None.</summary>
         string SetTachAssignment(int fan);
 
+        /// <summary>Choose the meter behind the tachometer panel: a <see cref="PcueTachSources"/> value.</summary>
+        string SetTachSource(string source);
+
         /// <summary>Reset the Min/Max/Avg statistics.</summary>
         string ResetStats();
 
@@ -337,6 +340,11 @@ namespace pCUE
                             ReadInt(context, body, "fan", -1))).ConfigureAwait(false);
                         return;
 
+                    case "/tach/source":
+                        await Act(context, body => _target.SetTachSource(
+                            ReadString(context, body, "value"))).ConfigureAwait(false);
+                        return;
+
                     case "/reset":
                         await Act(context, body => _target.ResetStats()).ConfigureAwait(false);
                         return;
@@ -612,6 +620,7 @@ namespace pCUE
                     "POST /cpu/start|stop             - CPU monitoring",
                     "POST /tach/connect|disconnect    - bench tachometer",
                     "POST /tach/assign?fan=2          - feed fan N's RPM from the tachometer (0 = none)",
+                    "POST /tach/source?value=optical  - ut372 (USB-HID meter) or optical (RPM Logger)",
                     "POST /reset                      - reset Min/Max/Avg statistics",
                     "POST /settings/*                 - average, auto-start, auto-connect, tacho-adjust",
                     "POST /system/kill-icue           - stop conflicting Corsair services",

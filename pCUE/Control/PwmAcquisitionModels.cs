@@ -70,15 +70,29 @@ namespace pCUE
         public string operatorName { get; set; }
         public string reason { get; set; }
     }
+    /// <summary>
+    /// <see cref="AcquisitionRpm.source"/> tags of the external RPM meters. They are part of the
+    /// acquisition protocol shared with Noise Auto Testing, so they name the meter, not its transport.
+    /// </summary>
+    public static class ExternalFeedbackSources
+    {
+        public const string HidTachometer = "external-hid";
+        public const string OpticalTachometer = "xiao-optical";
+    }
     public sealed class AcquisitionRpm
     {
         public double? value { get; set; }
-        public string source { get; set; } = "external-hid";
+        public string source { get; set; } = ExternalFeedbackSources.HidTachometer;
         public string sampleSessionId { get; set; }
         public long? sampleSequence { get; set; }
         public string sampleUtc { get; set; }
         public double? sampleAgeMs { get; set; }
         public bool? batteryLow { get; set; }
+        /// <summary>
+        /// The meter is live but has no value yet because the fan is spinning up or coasting down
+        /// (the optical RPM Logger's WAIT and LATE). Null from meters that report no such state.
+        /// </summary>
+        public bool? transitional { get; set; }
     }
     public sealed class PwmAmbientConfirmation
     {

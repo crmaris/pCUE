@@ -66,6 +66,11 @@ try {
                         if ($req.HttpMethod -ne 'POST') { $resp.StatusCode = 405; $body = '{"error":"POST required."}' }
                         else { $body = '{"ok":true}' }
                     }
+                    '/tach/source' {
+                        if ($req.HttpMethod -ne 'POST') { $resp.StatusCode = 405; $body = '{"error":"POST required."}' }
+                        elseif ($req.QueryString['value'] -ne 'optical') { $resp.StatusCode = 400; $body = '{"ok":false,"error":"wrong source"}' }
+                        else { $body = '{"ok":true}' }
+                    }
                     '/screenshot' {
                         $resp.ContentType = 'image/png'
                         $png = New-Object byte[] 6000
@@ -115,6 +120,8 @@ try {
     Check-Cli 'info lists endpoints' (@('info') + $srv + @('-Token', $Token)) 0 'protocolVersion'
     Check-Cli 'duty write ok' (@('duty', '2', '45') + $srv + @('-Token', $Token)) 0 'ok'
     Check-Cli 'loglevel reads' (@('loglevel') + $srv + @('-Token', $Token)) 0 ''
+    Check-Cli 'tach source write ok' (@('tach', 'source', 'optical') + $srv + @('-Token', $Token)) 0 'ok'
+    Check-Cli 'status from an older pCUE shows the HID meter' (@('status') + $srv + @('-Token', $Token)) 0 'ut372 not connected'
     $shot = Join-Path ([System.IO.Path]::GetTempPath()) 'pcue-e2e-shot.png'
     try { if (Test-Path $shot) { Remove-Item $shot -Force } } catch { }
     Check-Cli 'shot downloads' (@('shot', 'main', $shot) + $srv + @('-Token', $Token)) 0 'KB'
@@ -127,6 +134,7 @@ try {
     Check-Cli 'missing token refused' (@('status') + $srv) 1 'Refused'
     Check-Cli 'bad fan rejected' (@('duty', '9', '45') + $srv + @('-Token', $Token)) 3 'Fan must be 1-6'
     Check-Cli 'bad duty rejected' (@('duty', '2', '101') + $srv + @('-Token', $Token)) 3 'Duty must be 0-100'
+    Check-Cli 'bad tach source rejected' (@('tach', 'source', 'laser') + $srv + @('-Token', $Token)) 3 'ut372 or optical'
     Check-Cli 'unknown command rejected' (@('frobnicate') + $srv + @('-Token', $Token)) 3 'Unknown command'
     $dead = Get-FreeTcpPort
     Check-Cli 'unreachable server' @('status', '-Server', "127.0.0.1:$dead", '-TimeoutSec', '3') 2 'Cannot reach'
