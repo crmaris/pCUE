@@ -1,5 +1,20 @@
 # pCUE — handover (canonical)
 
+## 2026-12-16 — 1.7.5 publication verified
+
+PR **#41** merged into `master` as `566be51fdfad463861f3ec3db6fdd3b068d27206` (feature `db02a23`, Cooling
+controllers fix `dc5d907`); its tree equals the packed source. Public tag **v1.7.5** points there:
+https://github.com/crmaris/pCUE/releases/tag/v1.7.5 , with setup, portable ZIP and both sidecars. GitHub's server
+digests equal the local hashes, and an anonymous download of the installer re-hashed to
+`9E3C4440C6D5C53761539EB266615A19080BBF06BB91530F17B45E5FE43E5805` (2,682,739 bytes).
+
+Update feed: `crmaris/powenetics-updates` PR **#23** merged as `4c54639bb809e7710895c45063fa832c786995e0`;
+`apps.pcue` is 1.7.5 with that URL and hash, `apps.pcue-linux` stays 1.7.4, every other entry byte-identical. The
+anonymous commit-pinned and live `main/components.json` both serve 1.7.5. Registered Windows installs will now
+update silently when cooling control is idle (the 1.7.4 unattended updater). The installed updater was not run
+against the new feed (same parser and format, only the values changed). Nothing was installed and no hardware was
+touched. Bench to-do: compare the optical reading with the UT372 on a real fan before trusting it.
+
 ## 2026-12-16 — RPM Logger optical tachometer as a second bench meter; Cooling controllers button visible again, 1.7.5
 
 Owner: "include the new tachometer in pcue", then "talk to Faganas app man / to find the new tacho". The Faganas
