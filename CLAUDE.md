@@ -1,5 +1,22 @@
 # pCUE — handover (canonical)
 
+## 2026-12-27 — 1.7.7 publication verified
+
+PR **#45** merged into `master` as `192eea2f8a1edc41b15876dbdb31321af38c48a0` (feature `5d55857`). Public tag
+**v1.7.7** points there: https://github.com/crmaris/pCUE/releases/tag/v1.7.7 , with all eight assets (Windows
+setup + portable ZIP, Linux `.deb` + portable `.tar.gz`, and all four `.sha256` sidecars). Anonymous downloads
+re-hashed byte-identical to local hashes:
+- `pCUE_1.7.7_setup.exe`: `4782BA66F679A389F951C8FFCDBCCEEAF55C6C048A41B6961960D0B551EB32DA` (2,687,027 bytes)
+- `pcue-linux_1.7.7_amd64.deb`: `B2D639737E9A35EFBBA212FBCA01A92197E34C5F727DE499C56A115C9909393B` (43,469,088 bytes)
+- `pCUE_1.7.7_linux-x64.tar.gz`: `B318E05F451AA588EEA14D3A3E4EACE7A0CDEED85257CE060D7AF71C49C9801A` (43,467,587 bytes)
+
+Update feed: `crmaris/powenetics-updates` PR **#26** (`881e7655abc68012ce30a188de96224502d38e92`, versions/URLs/hashes)
+and PR **#27** (`29fc813df84f0fa0d4d0afa8a5442a2ad4fe9421`, 1.7.7 release notes) merged into `main`; both
+`apps.pcue` and `apps.pcue-linux` serve `1.7.7` with matching URLs, SHA-256 digests and notes, and every other
+entry is unchanged. Verified anonymously against commit-pinned `components.json` and parsed with
+`linux/packaging/update-linux.py` (`release_entry(doc, "1.7.6")`). Nothing was installed locally and no physical
+hardware was touched.
+
 ## 2026-12-27 — Architecture decomposition, remote staleness, Linux recovery exit dialog, and docs refresh, 1.7.7
 
 Follow-up maintainability and operator-UX release implementing all software-only improvements identified in
