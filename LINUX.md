@@ -69,11 +69,16 @@ floor does not establish a safe operating range for every physical pump.
 
 CORE/XT, LINK and OCTO save the selected settings before the first write. Stop /
 restore reopens only the exact saved device, restores and verifies the baseline,
-and removes recovery only after success. A failed restore prevents normal exit and
-retains `cooling-recovery.json` under `$XDG_STATE_HOME/pcue-linux` (default
-`~/.local/state/pcue-linux`). Reconnect to the same USB port if recovery is pending;
-never delete this file to bypass recovery. Commander PRO follows the Windows
-manual-control behavior: its last commanded settings remain after disconnect.
+and removes recovery only after success. On window close pCUE Linux attempts
+restoration automatically first; if restore fails (for example because the USB
+controller was unplugged or lost), it prompts to stay open and retry by default,
+or lets you explicitly confirm exiting with recovery pending while keeping
+`cooling-recovery.json` under `$XDG_STATE_HOME/pcue-linux` (default
+`~/.local/state/pcue-linux`) and the `/var/lib/pcue-linux/recovery/recovery-<uid>`
+updater-block marker intact until restoration succeeds on the next launch.
+Reconnect to the same USB port if recovery is pending; never delete these files
+to bypass recovery. Commander PRO follows the Windows manual-control behavior:
+its last commanded settings remain after disconnect.
 
 The source uses the same protocol code as Windows, but **Linux hardware behavior
 still needs physical commissioning**. Linux launch, rendering, package extraction
@@ -88,10 +93,13 @@ PCUE_TOKEN='<token>' pcue-linux --remote 192.168.1.20 --port 5056
 pcue-linux --serve                       # optional localhost API, off by default
 ```
 
-The remote token stays in memory. The GUI exposes selected-output commands only;
-unselected remote fans are never included in Apply. A remote connection does not
-open the Linux computer's USB controller. Local API acquisition calls return an
-unsupported error; no acoustic-control capability is claimed.
+The remote token stays in memory. While connected to a remote pCUE instance, the
+status line surfaces stale SSE telemetry (`· stale (Ns ago)`) once 3 seconds pass
+without a fresh snapshot, before the 15-second inactivity reconnect trips. The GUI
+exposes selected-output commands only; unselected remote fans are never included
+in Apply. A remote connection does not open the Linux computer's USB controller.
+Local API acquisition calls return an unsupported error; no acoustic-control
+capability is claimed.
 
 ## Build and validate
 

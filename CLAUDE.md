@@ -1,5 +1,71 @@
 # pCUE — handover (canonical)
 
+## 2026-12-27 — Architecture decomposition, remote staleness, Linux recovery exit dialog, and docs refresh, 1.7.7
+
+Follow-up maintainability and operator-UX release implementing all software-only improvements identified in
+the 1.7.6 review without altering pinned dependencies (`HidSharp 2.1.0`, `LibreHardwareMonitorLib 0.9.4`),
+`AssemblyVersion` (`1.1.0.0`), `MainWindow.xaml` geometry, Linux lock files, or `shared/*` canonical
+revision-7 hashes.
+
+- **Windows `MainWindow` decomposition (`pCUE/MainWindow.xaml.cs`, `MainWindow.Remote.cs`,
+  `MainWindow.Tachometer.cs`, `MainWindow.Updates.cs`, `Monitoring/CpuMonitorService.cs`,
+  `Monitoring/RunStatSet.cs`, `Remote/LocalUiStateStore.cs`, `pCUE.csproj`):**
+  - Reduced `MainWindow.xaml.cs` from 3,330 lines to 1,302 lines by splitting subsystem handlers into focused
+    partial files (`MainWindow.Remote.cs`, `MainWindow.Tachometer.cs`, `MainWindow.Updates.cs`).
+  - Extracted `RunStat` / `RunStatSet` into WPF-free `pCUE/Monitoring/RunStatSet.cs` (with configurable
+    rollover budget and thread-safe reads/writes/resets).
+  - Extracted LibreHardwareMonitor `Computer` lifecycle and background polling into
+    `pCUE/Monitoring/CpuMonitorService.cs` (exposing the shared `Computer` instance to
+    `CoolingControllersWindow` and disposing cleanly on window close).
+  - Replaced the 15 loose `savedLocal*` fields on `MainWindow` with `pCUE/Remote/LocalUiStateStore.cs`
+    (`LocalUiSnapshot`).
+- **Visible remote telemetry staleness on Windows & Linux (`pCUE/Remote/PcueRemoteModels.cs`,
+  `PcueRemoteClient.cs`, `MainWindow.Remote.cs`, `MainWindow.xaml.cs`, `linux/MainWindow.cs`):**
+  - Backed `PcueRemoteClient.LastSnapshotUtc` with `Interlocked` ticks and added shared
+    `RemoteTelemetryFreshness` (`StaleThresholdSeconds = 3.0`, culture-invariant `· stale (Ns ago)` suffix).
+  - Both Windows (`Set_Min_Max_AVG_timer_Tick` → `UpdateRemoteStalenessUi`) and Linux (`Poll`) now surface
+    the staleness age once ≥ 3 s pass without a fresh SSE snapshot, before the 15 s hard inactivity
+    disconnect trips, and clear back to live status as soon as a fresh snapshot arrives.
+- **Linux failed-recovery exit escape hatch (`linux/MainWindow.cs`, `LINUX.md`):**
+  - Window close still attempts automatic `native.Restore(...)` first. If restore fails (e.g., missing or
+    disconnected USB controller), pCUE Linux now shows a modal confirmation dialog defaulting to **Stay open
+    (retry restore)** while offering **Exit with recovery pending**, which disposes live handles/locks
+    cleanly without requiring `kill -9` and preserves both `cooling-recovery.json` and
+    `/var/lib/pcue-linux/recovery/recovery-<uid>` until restoration succeeds on a subsequent launch.
+- **Stale UI & documentation labels refreshed (`pCUE/MainWindow.xaml`, `COOLING-CONTROLLERS.md`,
+  `shared/README.md`, `LINUX.md`):**
+  - Updated `MainWindow.xaml` cooling-controllers summary caption (same `Margin="218,685,0,0"` and
+    `Width="386"`) to `"CORE / XT · LINK · IO · OCTO · Mainboard · Experimental"`.
+  - Updated `shared/README.md` parity section to reflect manifest revision 7 and all four conformance
+    suites; updated `COOLING-CONTROLLERS.md` to accurately reflect enabled iCUE LINK percentage control
+    (refused while `iCUE.exe` runs; physical validation scope noted); updated `LINUX.md` for failed-restore
+    exit confirmation and remote staleness visibility.
+- **New unit tests (`tests/RemoteProtocolTests/Program.cs`, `linux/tests/Program.cs`):**
+  - Added `RunStatSet` (non-positive/non-finite ignore, Min/Max/Avg, rollover boundary, concurrent access)
+    and `RemoteTelemetryFreshness` (culture-invariant threshold/formatting) checks on Windows.
+  - Added Linux `.NET 10` checks for `RemoteTelemetryFreshness` parity and simulated exit-with-pending-recovery
+    persistence across session dispose + fresh `NativeSession` reopen.
+
+Validation (local/offline, no hardware touched):
+- Python updater tests: 5/5 passed (`artifacts/validation-1.7.7/linux-python-tests.log`).
+- Full Windows `scripts/Invoke-LocalCI.ps1 -NoPack`: passed — Debug build with unchanged 4-warning baseline,
+  release artifact guard, shared revision-7 manifest & conformance (62 CORE / 67 LINK / 158 IO / 3281
+  peripheral + recovery/panel), RPM hold & optical 28/28, acquisition 72/72, remote protocol + Authenticode +
+  `RunStatSet`/`RemoteTelemetryFreshness` + stalled SSE, bench dry-run, CLI e2e 17/17, UI layout 18 + 121
+  zero overlaps, Sync + cooling interlocks (`artifacts/validation-1.7.7/local-ci.log`).
+- Linux locked `.NET 10` (`-r linux-x64 -p:RestoreLockedMode=true -warnaserror`, lock files unchanged) +
+  native WSL execution: 0 warnings, 61/61 checks passed (`artifacts/validation-1.7.7/linux-dotnet-tests.log`).
+
+One Release pack auto-bumped `AssemblyFileVersion` 1.7.6 → **1.7.7** (`AssemblyVersion` stays `1.1.0.0`):
+- `artifacts/pCUE_1.7.7_setup.exe` (unsigned, 2,687,027 bytes): SHA256 `4782BA66F679A389F951C8FFCDBCCEEAF55C6C048A41B6961960D0B551EB32DA`
+- `artifacts/pCUE_1.7.7_portable.zip` (740,849 bytes, 7 entries): SHA256 `5DB8BFF793FD9C74803699FBBA8B148675756C4E9AE67108E92345E2DD65667E`
+- staged `pCUE.exe` (519,680 bytes): SHA256 `E791EC9AAC6C293C2E5830CEE23434E03F02295BAD6FFDBFE5158FFF44E1D0AA`
+- `artifacts/pcue-linux_1.7.7_amd64.deb` (43,469,088 bytes): SHA256 `B2D639737E9A35EFBBA212FBCA01A92197E34C5F727DE499C56A115C9909393B`
+- `artifacts/pCUE_1.7.7_linux-x64.tar.gz` (43,467,587 bytes, extracted ELF reports `pCUE Linux 1.7.7`): SHA256 `B318E05F451AA588EEA14D3A3E4EACE7A0CDEED85257CE060D7AF71C49C9801A`
+
+All four sidecars verified; `artifacts/validation-1.7.7/` retains all build, test and package verification logs.
+No physical bench hardware was touched and nothing was installed locally.
+
 ## 2026-12-27 — 1.7.6 publication verified
 
 PR **#43** merged into `master` as `b02b7c9a930471ed94d157a97ca34776d0737b2b` (feature `348645e`). Public tag

@@ -37,8 +37,15 @@ static class Tests
         Reject(() => new NativeSession(Path.Combine(scratch, "another-state"), _ => fake, marker), "Changing XDG state directory bypassed pending recovery");
         fake.FailRestore = true; Reject(() => session.Restore(new[] { device }), "Failed marker restore accepted");
         Check(File.Exists(marker) && File.Exists(record), "Failed restore removed persistent updater guard");
-        fake.FailRestore = false; session.Restore(new[] { device });
-        Check(!File.Exists(marker) && !File.Exists(record), "Successful restore did not release persistent updater guard");
+        // Simulate explicit "Exit with recovery pending": disposing the live session keeps both
+        // cooling-recovery.json and the updater-block marker intact across restart until restore succeeds.
+        session.Dispose();
+        Check(File.Exists(marker) && File.Exists(record), "Disposing after failed restore dropped pending recovery files");
+        using var reopened = new NativeSession(folder, _ => fake, marker);
+        Check(reopened.RecoveryRequired, "Reopened session lost pending recovery state");
+        Reject(() => reopened.Connect(device), "Reopened session allowed connect while recovery remained pending");
+        fake.FailRestore = false; reopened.Restore(new[] { device });
+        Check(!File.Exists(marker) && !File.Exists(record) && !reopened.RecoveryRequired, "Successful restore after restart did not release persistent updater guard");
     }
     static void TestPackageLock(string scratch)
     {
@@ -106,6 +113,10 @@ static class Tests
         Check(snapshot.fans[0].rpm == 1400 && snapshot.protocolVersion == 2, "Protocol JSON parity");
         Reject(() => serializer.DeserializeObject("{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":{\"i\":0}}}}}}}}}"), "Recursion limit ignored");
         Check(new Version("1.10.0") > new Version("1.9.9"), "Numeric update version ordering");
+        var now = new DateTime(2026, 12, 27, 12, 0, 10, DateTimeKind.Utc);
+        Check(RemoteTelemetryFreshness.FormatStaleSuffix(DateTime.MinValue, now) == null, "Unset snapshot timestamp marked stale");
+        Check(RemoteTelemetryFreshness.FormatStaleSuffix(now.AddSeconds(-2.5), now) == null, "Fresh remote snapshot marked stale");
+        Check(RemoteTelemetryFreshness.FormatStaleSuffix(now.AddSeconds(-4.4), now) == " · stale (4s ago)", "Stale remote snapshot suffix mismatch");
     }
     static void TestSensors(string scratch)
     {

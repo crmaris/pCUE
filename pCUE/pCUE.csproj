@@ -130,7 +130,10 @@
     <Compile Include="Control\PwmAcquisitionModels.cs" />
     <Compile Include="Control\PwmAcquisitionController.cs" />
     <Compile Include="Diagnostics\AppLog.cs" />
+    <Compile Include="Monitoring\CpuMonitorService.cs" />
+    <Compile Include="Monitoring\RunStatSet.cs" />
     <Compile Include="Remote\DiscoveryBeacon.cs" />
+    <Compile Include="Remote\LocalUiStateStore.cs" />
     <Compile Include="Remote\ProtectedToken.cs" />
     <Compile Include="Remote\PcueRemoteClient.cs" />
     <Compile Include="Remote\PcueRemoteModels.cs" />
@@ -147,6 +150,18 @@
       <DependentUpon>HelpWindow.xaml</DependentUpon>
     </Compile>
     <Compile Include="MainWindow.xaml.cs">
+      <DependentUpon>MainWindow.xaml</DependentUpon>
+      <SubType>Code</SubType>
+    </Compile>
+    <Compile Include="MainWindow.Remote.cs">
+      <DependentUpon>MainWindow.xaml</DependentUpon>
+      <SubType>Code</SubType>
+    </Compile>
+    <Compile Include="MainWindow.Tachometer.cs">
+      <DependentUpon>MainWindow.xaml</DependentUpon>
+      <SubType>Code</SubType>
+    </Compile>
+    <Compile Include="MainWindow.Updates.cs">
       <DependentUpon>MainWindow.xaml</DependentUpon>
       <SubType>Code</SubType>
     </Compile>

@@ -38,13 +38,25 @@ namespace pCUE
         private string _token = "";
         private volatile bool _isConnected;
         private volatile bool _disposed;
+        private long _lastSnapshotUtcTicks;
 
         public event EventHandler<PcueStatusSnapshot> SnapshotReceived;
         public event EventHandler<PcueRemoteConnectionEventArgs> ConnectionChanged;
 
         public bool IsConnected { get { return _isConnected; } private set { _isConnected = value; } }
         public string Endpoint { get { lock (_sessionLock) return _baseUri == null ? "" : _baseUri.ToString().TrimEnd('/'); } }
-        public DateTime LastSnapshotUtc { get; private set; } = DateTime.MinValue;
+        public DateTime LastSnapshotUtc
+        {
+            get
+            {
+                long ticks = Interlocked.Read(ref _lastSnapshotUtcTicks);
+                return ticks <= 0 ? DateTime.MinValue : new DateTime(ticks, DateTimeKind.Utc);
+            }
+            private set
+            {
+                Interlocked.Exchange(ref _lastSnapshotUtcTicks, value == DateTime.MinValue ? 0 : value.ToUniversalTime().Ticks);
+            }
+        }
 
         public async Task<PcueStatusSnapshot> ConnectAsync(string host, int port, string token)
         {
