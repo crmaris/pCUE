@@ -39,7 +39,7 @@ public sealed class MainWindow : Window
     readonly RemoteControlServer server;
     PcueStatusSnapshot remoteSnapshot;
     CoolingUsbInfo[] inventory = Array.Empty<CoolingUsbInfo>();
-    bool remoteActive, nativeActive, allowClose, portableUpdatePreparing;
+    bool remoteActive, nativeActive, allowClose, portableUpdatePreparing, remoteStaleShown, exitConfirmOpen;
     DateTime nextUpdateCheck = DateTime.UtcNow.AddSeconds(30);
     string pendingRelease;
     public MainWindow(bool preview)
@@ -77,8 +77,19 @@ public sealed class MainWindow : Window
         table.Children.Add(header); table.Children.Add(outputRows);
         root.Children.Add(new ScrollViewer { Content = table, HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled });
         Content = root;
-        remote.SnapshotReceived += (_, snapshot) => Dispatcher.UIThread.Post(() => { remoteSnapshot = snapshot; if (remoteActive) ShowSnapshot(snapshot); });
-        remote.ConnectionChanged += (_, connectionState) => Dispatcher.UIThread.Post(() => { if (remoteActive) status.Text = connectionState.Message; });
+        remote.SnapshotReceived += (_, snapshot) => Dispatcher.UIThread.Post(() =>
+        {
+            remoteSnapshot = snapshot;
+            if (!remoteActive) return;
+            ShowSnapshot(snapshot);
+            if (remoteStaleShown) { remoteStaleShown = false; status.Text = "Connected to " + remote.Endpoint; }
+        });
+        remote.ConnectionChanged += (_, connectionState) => Dispatcher.UIThread.Post(() =>
+        {
+            if (!remoteActive) return;
+            remoteStaleShown = false;
+            status.Text = connectionState.Message;
+        });
         timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) }; timer.Tick += async (_, _) => await Poll();
         Opened += async (_, _) =>
         {
@@ -92,16 +103,71 @@ public sealed class MainWindow : Window
         Closing += async (_, e) =>
         {
             if (allowClose || preview) return;
-            e.Cancel = true; timer.Stop();
+            e.Cancel = true;
+            if (exitConfirmOpen) return;
+            timer.Stop();
+            string restoreError = null;
             await Run(async () =>
             {
                 Check(local.StopHold());
-                if (native.RecoveryRequired) await Task.Run(() => native.Restore(CoolingUsbDiscovery.Find()));
-                native.Dispose(); remote.Dispose(); server?.Dispose(); local.Dispose(); instanceLock.Dispose(); packageLock?.Dispose();
-                allowClose = true; Close();
+                if (native.RecoveryRequired)
+                {
+                    try { await Task.Run(() => native.Restore(CoolingUsbDiscovery.Find())); }
+                    catch (Exception ex)
+                    {
+                        restoreError = ex.Message;
+                        if (!native.Connected) ClearLostNativeSession();
+                        return;
+                    }
+                }
+                ShutdownAndClose();
             });
+            if (!allowClose && restoreError != null)
+            {
+                status.Text = restoreError + " Saved recovery remains pending.";
+                exitConfirmOpen = true;
+                bool exitPending;
+                try { exitPending = await ConfirmExitWithPendingRecoveryAsync(restoreError); }
+                finally { exitConfirmOpen = false; }
+                if (exitPending) await Run(() => { ShutdownAndClose(); return Task.CompletedTask; });
+            }
             if (!allowClose) timer.Start();
         };
+    }
+    void ShutdownAndClose()
+    {
+        native.Dispose(); remote.Dispose(); server?.Dispose(); local.Dispose(); instanceLock.Dispose(); packageLock?.Dispose();
+        allowClose = true; Close();
+    }
+    async Task<bool> ConfirmExitWithPendingRecoveryAsync(string error)
+    {
+        var dialog = new Window
+        {
+            Title = "Controller recovery pending",
+            Width = 520,
+            SizeToContent = SizeToContent.Height,
+            CanResize = false,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+        };
+        bool confirmed = false;
+        var stay = new Button { Content = "Stay open (retry restore)", Padding = new Thickness(14, 9), MinHeight = 36, IsDefault = true, IsCancel = true };
+        stay.Click += (_, _) => dialog.Close();
+        var exit = new Button { Content = "Exit with recovery pending", Padding = new Thickness(14, 9), MinHeight = 36 };
+        exit.Click += (_, _) => { confirmed = true; dialog.Close(); };
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, HorizontalAlignment = HorizontalAlignment.Right };
+        buttons.Children.Add(stay);
+        buttons.Children.Add(exit);
+        var body = new StackPanel { Margin = new Thickness(20), Spacing = 14 };
+        body.Children.Add(new TextBlock
+        {
+            Text = "Could not restore the saved controller settings:\n" + error +
+                "\n\nExiting now will keep cooling-recovery.json and block automatic updates until you reconnect the same controller and run Stop / restore.",
+            TextWrapping = TextWrapping.Wrap,
+        });
+        body.Children.Add(buttons);
+        dialog.Content = body;
+        await dialog.ShowDialog(this);
+        return confirmed;
     }
     static Grid Header()
     {
@@ -139,7 +205,7 @@ public sealed class MainWindow : Window
         if (native.RecoveryRequired) throw new IOException("Restore the saved controller before changing targets.");
         if (target.SelectedIndex == 1)
         {
-            remoteSnapshot = await remote.ConnectAsync(host.Text, (int)(port.Value ?? 5056), token.Text); remoteActive = true; SetRows(6, false); InitializeProRows(remoteSnapshot); ShowSnapshot(remoteSnapshot); status.Text = "Connected to " + remote.Endpoint;
+            remoteSnapshot = await remote.ConnectAsync(host.Text, (int)(port.Value ?? 5056), token.Text); remoteActive = true; remoteStaleShown = false; SetRows(6, false); InitializeProRows(remoteSnapshot); ShowSnapshot(remoteSnapshot); status.Text = "Connected to " + remote.Endpoint;
         }
         else if (devices.SelectedItem is CoolingUsbInfo device)
         {
@@ -152,7 +218,7 @@ public sealed class MainWindow : Window
     async Task Disconnect()
     {
         if (native.RecoveryRequired) throw new IOException("Use Stop / restore before disconnecting this controller.");
-        if (remoteActive) { remote.Disconnect(); remoteActive = false; }
+        if (remoteActive) { remote.Disconnect(); remoteActive = false; remoteStaleShown = false; }
         else if (nativeActive) { native.Dispose(); nativeActive = false; }
         else Check(await Task.Run(() => local.SetCommanderOpen(false)));
         rows.ForEach(r => r.Rpm.Text = "—"); status.Text = "Disconnected. Commander PRO retains its last manual setting.";
@@ -265,7 +331,19 @@ public sealed class MainWindow : Window
         if (preview || !await operations.WaitAsync(0)) return;
         try
         {
-            if (remoteActive) { if (remoteSnapshot != null) ShowSnapshot(remoteSnapshot); }
+            if (remoteActive)
+            {
+                if (remoteSnapshot != null) ShowSnapshot(remoteSnapshot);
+                if (remote.IsConnected)
+                {
+                    string stale = RemoteTelemetryFreshness.FormatStaleSuffix(remote.LastSnapshotUtc, DateTime.UtcNow);
+                    if (stale != null)
+                    {
+                        remoteStaleShown = true;
+                        status.Text = "Connected to " + remote.Endpoint + stale + " — waiting for live telemetry";
+                    }
+                }
+            }
             else if (nativeActive)
             {
                 if (!native.Connected) { ClearLostNativeSession(); }

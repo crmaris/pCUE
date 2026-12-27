@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Generic;
+using System.Globalization;
 
 namespace pCUE
 {
@@ -116,5 +118,31 @@ namespace pCUE
         public string host { get; set; }
         public string url { get; set; }
         public bool requiresToken { get; set; }
+    }
+
+    /// <summary>
+    /// Shared staleness formatting for remote SSE telemetry on both Windows and Linux desktops.
+    /// The server streams every 500 ms; once 3 s pass without a fresh snapshot, the status line
+    /// surfaces the age so an operator never mistakes stalled readings for live data before the
+    /// hard 15 s inactivity disconnect trips.
+    /// </summary>
+    public static class RemoteTelemetryFreshness
+    {
+        public const double StaleThresholdSeconds = 3.0;
+
+        public static double? AgeSeconds(DateTime lastSnapshotUtc, DateTime nowUtc)
+        {
+            if (lastSnapshotUtc == DateTime.MinValue) return null;
+            double age = (nowUtc - lastSnapshotUtc).TotalSeconds;
+            return age < 0 ? 0 : age;
+        }
+
+        public static string FormatStaleSuffix(DateTime lastSnapshotUtc, DateTime nowUtc)
+        {
+            double? age = AgeSeconds(lastSnapshotUtc, nowUtc);
+            if (!age.HasValue || age.Value < StaleThresholdSeconds) return null;
+            int seconds = (int)Math.Floor(age.Value);
+            return " · stale (" + seconds.ToString(CultureInfo.InvariantCulture) + "s ago)";
+        }
     }
 }

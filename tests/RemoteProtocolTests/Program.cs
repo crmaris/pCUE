@@ -36,6 +36,7 @@ namespace pCUE.RemoteProtocolTests
             int port = GetFreeTcpPort();
             var target = new FakeTarget();
             CheckOfflineHardwareGuards();
+            CheckRunStatSetAndFreshness();
             await CheckDiscoveryResponderAsync();
             using var server = new RemoteControlServer(target, "http://127.0.0.1:" + port + "/", Token);
             server.Start();
@@ -353,6 +354,64 @@ namespace pCUE.RemoteProtocolTests
                 Assert(!AppUpdateService.AutomaticUpdateEligible(flags[0], flags[1], flags[2], flags[3], flags[4], flags[5]), "active ownership/recovery blocks unattended update");
             }
             Assert(!AppUpdateService.IsInstalledCopy(), "development test copy cannot replace a registered installation");
+        }
+
+        private static void CheckRunStatSetAndFreshness()
+        {
+            var stats = new RunStatSet(2);
+            stats.Add(0, 0);
+            stats.Add(0, -10);
+            stats.Add(0, double.NaN);
+            stats.Add(0, double.PositiveInfinity);
+            Assert(stats.Min(0) == 0 && stats.Max(0) == 0 && stats.Average(0) == 0, "non-positive/non-finite samples ignored");
+
+            stats.Add(0, 1000);
+            stats.Add(0, 1500);
+            stats.Add(0, 500);
+            stats.Add(0, 0);
+            Assert(stats.Min(0) == 500 && stats.Max(0) == 1500 && Math.Abs(stats.Average(0) - 1000.0) < 0.001,
+                "positive samples track Min/Max/Avg without zero regression");
+            Assert(stats.Min(-1) == 0 && stats.Max(99) == 0 && stats.Average(99) == 0,
+                "out-of-range series indices fail safe");
+
+            stats.Reset();
+            Assert(stats.Min(0) == 0 && stats.Max(0) == 0 && stats.Average(0) == 0, "reset clears stats");
+
+            // Rollover boundary: after 4 positive samples, the 5th resets prior history.
+            var small = new RunStatSet(2, rolloverSamples: 4);
+            small.Add(0, 100); small.Add(0, 200); small.Add(1, 300); small.Add(1, 400);
+            small.Add(0, 900);
+            Assert(small.Min(0) == 900 && small.Max(0) == 900 && small.Min(1) == 0,
+                "rollover resets all series once sample budget is reached");
+
+            // Concurrent thread-safety smoke test.
+            var concurrent = new RunStatSet(3);
+            Parallel.For(0, 4, worker =>
+            {
+                for (int i = 1; i <= 250; i++)
+                {
+                    concurrent.Add(worker % 3, 500 + i);
+                    _ = concurrent.Min(worker % 3);
+                    _ = concurrent.Max(worker % 3);
+                    _ = concurrent.Average(worker % 3);
+                }
+            });
+            Assert(concurrent.Min(0) == 501 && concurrent.Max(0) == 750, "concurrent RunStatSet remains consistent");
+
+            // RemoteTelemetryFreshness checks across cultures.
+            DateTime now = new DateTime(2026, 12, 27, 12, 0, 10, DateTimeKind.Utc);
+            Assert(RemoteTelemetryFreshness.AgeSeconds(DateTime.MinValue, now) == null, "MinValue has no age");
+            Assert(RemoteTelemetryFreshness.FormatStaleSuffix(DateTime.MinValue, now) == null, "MinValue not stale");
+            Assert(RemoteTelemetryFreshness.AgeSeconds(now.AddSeconds(2), now) == 0, "clock skew clamps to 0");
+            Assert(RemoteTelemetryFreshness.FormatStaleSuffix(now.AddSeconds(-2.9), now) == null, "<3s stays fresh");
+            var prevCulture = System.Globalization.CultureInfo.CurrentCulture;
+            try
+            {
+                System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.GetCultureInfo("de-DE");
+                Assert(RemoteTelemetryFreshness.FormatStaleSuffix(now.AddSeconds(-3.0), now) == " · stale (3s ago)", "3.0s formats stale suffix");
+                Assert(RemoteTelemetryFreshness.FormatStaleSuffix(now.AddSeconds(-9.8), now) == " · stale (9s ago)", "9.8s floors stale seconds");
+            }
+            finally { System.Globalization.CultureInfo.CurrentCulture = prevCulture; }
         }
 
         private static void CheckAuthenticodeTampering()

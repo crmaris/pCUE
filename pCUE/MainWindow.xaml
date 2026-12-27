@@ -197,6 +197,6 @@
         <CheckBox x:Name="Debug_Log_CheckBox" Content="Local debug" Grid.ColumnSpan="2" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="419,645,0,0" Foreground="#FFF5EFEF" ToolTip="Verbose logging for this pCUE to %LOCALAPPDATA%\pCUE\logs." Checked="Debug_Log_Changed" Unchecked="Debug_Log_Changed"/>
         <TextBlock x:Name="Remote_Status_Label" Grid.ColumnSpan="2" Text="● Off" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="510,646,0,0" Width="94" Height="20" TextTrimming="CharacterEllipsis" FontWeight="Bold" Foreground="#FFD3D3D3"/>
         <Button x:Name="Cooling_Controllers_Button" Content="Cooling controllers" Grid.ColumnSpan="2" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="16,680,0,0" Width="190" Height="28" Background="#FF3806FB" Foreground="White" Click="Cooling_Controllers_Click"/>
-        <TextBlock Text="CORE / CORE XT · Fan and pump % · Experimental" Grid.ColumnSpan="2" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="218,685,0,0" Width="386" Foreground="White"/>
+        <TextBlock Text="CORE / XT · LINK · IO · OCTO · Mainboard · Experimental" Grid.ColumnSpan="2" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="218,685,0,0" Width="386" Foreground="White"/>
     </Grid>
 </Window>
