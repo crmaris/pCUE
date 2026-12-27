@@ -80,7 +80,9 @@ namespace pCUE
         {
             try
             {
-                string running = Path.GetFullPath(Process.GetCurrentProcess().MainModule.FileName);
+                string running;
+                using (var proc = Process.GetCurrentProcess())
+                    running = Path.GetFullPath(proc.MainModule.FileName);
                 const string keyName = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{FFD36531-9723-41F5-B7F1-EF00D5E83765}_is1";
                 foreach (var view in new[] { Microsoft.Win32.RegistryView.Registry64, Microsoft.Win32.RegistryView.Registry32 })
                 using (var root = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, view))
@@ -170,11 +172,35 @@ namespace pCUE
             if (!IsHttps(manifestUrl))
                 return AppUpdateInfo.Failure(installed, "Manifest URL must use HTTPS.");
 
+            const int MaxManifestBytes = 1024 * 1024;
             try
             {
-                string json = await _http.GetStringAsync(manifestUrl).ConfigureAwait(false);
-                cancellationToken.ThrowIfCancellationRequested();
-                return BuildFromManifest(json, installed);
+                using (HttpResponseMessage response = await _http
+                           .GetAsync(manifestUrl, HttpCompletionOption.ResponseHeadersRead,
+                                     cancellationToken).ConfigureAwait(false))
+                {
+                    response.EnsureSuccessStatusCode();
+                    Uri finalUri = response.RequestMessage?.RequestUri;
+                    if (finalUri != null && finalUri.Scheme != Uri.UriSchemeHttps)
+                        return AppUpdateInfo.Failure(installed, "Manifest redirect must use HTTPS.");
+                    if (response.Content.Headers.ContentLength.HasValue &&
+                        response.Content.Headers.ContentLength.Value > MaxManifestBytes)
+                        return AppUpdateInfo.Failure(installed, "Update manifest is too large.");
+                    using (Stream src = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                    using (var ms = new MemoryStream())
+                    {
+                        var buffer = new byte[16384];
+                        int read;
+                        while ((read = await src.ReadAsync(buffer, 0, buffer.Length, cancellationToken).ConfigureAwait(false)) > 0)
+                        {
+                            if (ms.Length + read > MaxManifestBytes)
+                                return AppUpdateInfo.Failure(installed, "Update manifest is too large.");
+                            ms.Write(buffer, 0, read);
+                        }
+                        string json = System.Text.Encoding.UTF8.GetString(ms.ToArray());
+                        return BuildFromManifest(json, installed);
+                    }
+                }
             }
             catch (OperationCanceledException)
             {
@@ -293,6 +319,7 @@ namespace pCUE
             if (string.IsNullOrWhiteSpace(fileName)) fileName = "pCUE_setup.exe";
             if (fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) fileName = "pCUE_setup.exe";
             string target = Path.Combine(dir, fileName);
+            string tempTarget = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
 
             if (progress != null) progress.Report("Downloading " + fileName + "...");
 
@@ -303,11 +330,14 @@ namespace pCUE
                                      cancellationToken).ConfigureAwait(false))
                 {
                     response.EnsureSuccessStatusCode();
+                    Uri finalUri = response.RequestMessage?.RequestUri;
+                    if (finalUri != null && finalUri.Scheme != Uri.UriSchemeHttps)
+                        throw new InvalidOperationException("Update download redirect must use HTTPS.");
                     if (response.Content.Headers.ContentLength.HasValue &&
                         response.Content.Headers.ContentLength.Value > MaxInstallerBytes)
                         throw new InvalidOperationException("Update installer too large; refusing download.");
                     using (Stream src = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
-                    using (var dst = new FileStream(target, FileMode.Create, FileAccess.Write,
+                    using (var dst = new FileStream(tempTarget, FileMode.CreateNew, FileAccess.Write,
                                                     FileShare.None, 81920, true))
                     {
                         var buffer = new byte[81920];
@@ -322,42 +352,43 @@ namespace pCUE
                         }
                     }
                 }
+
+                if (progress != null) progress.Report("Verifying checksum...");
+
+                string actual = ComputeSha256(tempTarget);
+                if (!actual.Equals(info.Sha256.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        "Checksum mismatch - the download was rejected and deleted. Expected " +
+                        info.Sha256.Trim() + ", got " + actual + ".");
+                }
+
+                string pin = (ExpectedSignerThumbprint ?? "").Replace(" ", "").Trim();
+                if (pin.Length > 0)
+                {
+                    if (progress != null) progress.Report("Verifying signature...");
+                    string signer = GetAuthenticodeThumbprint(tempTarget);
+                    if (signer == null)
+                    {
+                        throw new InvalidOperationException(
+                            "The download has no valid trusted Authenticode signature but a signer pin is configured - rejected and deleted.");
+                    }
+                    if (!signer.Equals(pin, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException(
+                            "Signer mismatch - the download was rejected and deleted. Expected " +
+                            pin + ", got " + signer + ".");
+                    }
+                }
+
+                // Publish at the final filename only after checksum and optional signer checks pass.
+                if (File.Exists(target)) File.Replace(tempTarget, target, null);
+                else File.Move(tempTarget, target);
             }
             catch
             {
-                TryDelete(target);
+                TryDelete(tempTarget);
                 throw;
-            }
-
-            if (progress != null) progress.Report("Verifying checksum...");
-
-            string actual = ComputeSha256(target);
-            if (!actual.Equals(info.Sha256.Trim(), StringComparison.OrdinalIgnoreCase))
-            {
-                TryDelete(target);
-                throw new InvalidOperationException(
-                    "Checksum mismatch - the download was rejected and deleted. Expected " +
-                    info.Sha256.Trim() + ", got " + actual + ".");
-            }
-
-            string pin = (ExpectedSignerThumbprint ?? "").Replace(" ", "").Trim();
-            if (pin.Length > 0)
-            {
-                if (progress != null) progress.Report("Verifying signature...");
-                string signer = GetAuthenticodeThumbprint(target);
-                if (signer == null)
-                {
-                    TryDelete(target);
-                    throw new InvalidOperationException(
-                        "The download has no valid trusted Authenticode signature but a signer pin is configured - rejected and deleted.");
-                }
-                if (!signer.Equals(pin, StringComparison.OrdinalIgnoreCase))
-                {
-                    TryDelete(target);
-                    throw new InvalidOperationException(
-                        "Signer mismatch - the download was rejected and deleted. Expected " +
-                        pin + ", got " + signer + ".");
-                }
             }
 
             if (progress != null) progress.Report("Verified.");

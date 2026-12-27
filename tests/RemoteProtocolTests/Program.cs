@@ -39,9 +39,10 @@ namespace pCUE.RemoteProtocolTests
             await CheckDiscoveryResponderAsync();
             using var server = new RemoteControlServer(target, "http://127.0.0.1:" + port + "/", Token);
             server.Start();
-            await CheckLegacySecurityAsync(port);
+            await CheckLegacySecurityAsync(port, target);
             target.ResetTestCounts();
             await CheckAcquisitionProtocolAsync(port, target);
+            await CheckStalledStreamDetectionAsync();
 
             using (var invalid = new PcueRemoteClient())
             {
@@ -127,7 +128,7 @@ namespace pCUE.RemoteProtocolTests
             }
         }
 
-        private static async Task CheckLegacySecurityAsync(int port)
+        private static async Task CheckLegacySecurityAsync(int port, FakeTarget target)
         {
             using (var http = new HttpClient { BaseAddress = new Uri("http://127.0.0.1:" + port), Timeout = TimeSpan.FromSeconds(5) })
             {
@@ -152,10 +153,102 @@ namespace pCUE.RemoteProtocolTests
                 // Deprecated ?token= still works for legacy routes (header preferred).
                 Assert((await http.PostAsync("/reset?token=" + Token, new StringContent(""))).IsSuccessStatusCode,
                     "legacy ?token= compat");
+                // GET /hold/config?token= must read config, not treat ?token= as a config mutation (405).
+                Assert((await http.GetAsync("/hold/config?token=" + Token)).IsSuccessStatusCode,
+                    "GET /hold/config?token= reads cleanly");
+                // POST /hold/config decimal JSON body must parse culture-invariantly (never 20.5 -> 205).
+                var prevCulture = System.Globalization.CultureInfo.CurrentCulture;
+                try
+                {
+                    System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.GetCultureInfo("de-DE");
+                    var cfgReq = new HttpRequestMessage(HttpMethod.Post, "/hold/config");
+                    cfgReq.Headers.Add("X-pCUE-Token", Token);
+                    cfgReq.Content = new StringContent("{\"tolerance\":20.5}", Encoding.UTF8, "application/json");
+                    Assert((await http.SendAsync(cfgReq)).IsSuccessStatusCode, "POST /hold/config decimal JSON");
+                    Assert(target.LastTolerance.HasValue && Math.Abs(target.LastTolerance.Value - 20.5) < 0.001,
+                        "decimal /hold/config preserved under comma-decimal culture");
+                }
+                finally { System.Globalization.CultureInfo.CurrentCulture = prevCulture; }
+                // POST /log/level accepts JSON body as well as query string.
+                var lvlReq = new HttpRequestMessage(HttpMethod.Post, "/log/level");
+                lvlReq.Headers.Add("X-pCUE-Token", Token);
+                lvlReq.Content = new StringContent("{\"value\":\"info\"}", Encoding.UTF8, "application/json");
+                Assert((await http.SendAsync(lvlReq)).IsSuccessStatusCode, "POST /log/level accepts JSON body");
                 // Read-only routes stay GET-able.
                 var status = new HttpRequestMessage(HttpMethod.Get, "/status");
                 status.Headers.Add("X-pCUE-Token", Token);
                 Assert((await http.SendAsync(status)).IsSuccessStatusCode, "status stays GET");
+            }
+        }
+
+        private static async Task CheckStalledStreamDetectionAsync()
+        {
+            int port = GetFreeTcpPort();
+            using var listener = new HttpListener();
+            listener.Prefixes.Add("http://127.0.0.1:" + port + "/");
+            listener.Start();
+            using var stopServer = new CancellationTokenSource();
+            Task serverLoop = Task.Run(async () =>
+            {
+                while (!stopServer.IsCancellationRequested)
+                {
+                    HttpListenerContext ctx;
+                    try { ctx = await listener.GetContextAsync().ConfigureAwait(false); }
+                    catch { break; }
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            string path = ctx.Request.Url.AbsolutePath;
+                            if (path == "/status")
+                            {
+                                string json = "{\"app\":\"pCUE\",\"protocolVersion\":2,\"version\":\"9.9.9\",\"machine\":\"STALL-TEST\"," +
+                                    "\"commander\":{\"connected\":false,\"firmware\":\"\"}," +
+                                    "\"cpu\":{\"temperature\":\"0\",\"mhz\":\"0\",\"load\":\"0\",\"monitoring\":false}," +
+                                    "\"fans\":[{\"fan\":1,\"rpm\":0,\"mode\":\"auto\",\"setpoint\":0},{\"fan\":2,\"rpm\":0,\"mode\":\"auto\",\"setpoint\":0}," +
+                                    "{\"fan\":3,\"rpm\":0,\"mode\":\"auto\",\"setpoint\":0},{\"fan\":4,\"rpm\":0,\"mode\":\"auto\",\"setpoint\":0}," +
+                                    "{\"fan\":5,\"rpm\":0,\"mode\":\"auto\",\"setpoint\":0},{\"fan\":6,\"rpm\":0,\"mode\":\"auto\",\"setpoint\":0}]," +
+                                    "\"tachometer\":{\"connected\":false,\"rpm\":null,\"batteryLow\":false,\"assignedFan\":null}," +
+                                    "\"hold\":{\"running\":false,\"status\":\"Idle\",\"target\":0,\"tachoAdjust\":false}," +
+                                    "\"settings\":{\"averageValues\":false,\"autoStart\":false,\"autoConnect\":false}}";
+                                byte[] bytes = Encoding.UTF8.GetBytes(json);
+                                ctx.Response.StatusCode = 200;
+                                ctx.Response.ContentType = "application/json";
+                                ctx.Response.ContentLength64 = bytes.Length;
+                                await ctx.Response.OutputStream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
+                                ctx.Response.Close();
+                            }
+                            else if (path == "/stream")
+                            {
+                                ctx.Response.StatusCode = 200;
+                                ctx.Response.ContentType = "text/event-stream";
+                                byte[] comment = Encoding.UTF8.GetBytes(": stalled stream\n\n");
+                                await ctx.Response.OutputStream.WriteAsync(comment, 0, comment.Length).ConfigureAwait(false);
+                                await ctx.Response.OutputStream.FlushAsync().ConfigureAwait(false);
+                                try { await Task.Delay(30000, stopServer.Token).ConfigureAwait(false); } catch { }
+                                try { ctx.Response.Close(); } catch { }
+                            }
+                        }
+                        catch { }
+                    });
+                }
+            });
+
+            try
+            {
+                using var client = new PcueRemoteClient { StreamInactivityTimeoutMs = 1200 };
+                using var lost = new ManualResetEventSlim(false);
+                client.ConnectionChanged += (_, e) => { if (!e.Connected) lost.Set(); };
+                await client.ConnectAsync("127.0.0.1", port, Token);
+                Assert(lost.Wait(TimeSpan.FromSeconds(5)), "stalled SSE stream must trip inactivity timeout");
+                Assert(!client.IsConnected, "stalled stream clears IsConnected");
+                client.Disconnect();
+            }
+            finally
+            {
+                stopServer.Cancel();
+                try { listener.Stop(); } catch { }
+                try { await serverLoop.ConfigureAwait(false); } catch { }
             }
         }
 
@@ -243,6 +336,8 @@ namespace pCUE.RemoteProtocolTests
             Assert(!commander.WriteFanSpeed(0, -5), "negative RPM refused without hardware");
             Assert(!commander.WriteFanSpeed(0, 70000), "oversize RPM refused without hardware");
             Assert(!commander.WriteFanPower(0, 50), "duty write refused without hardware");
+            Assert(!commander.WriteFanDetectionType(-1, FanDetectionType.FourPin), "negative channel mode write refused");
+            Assert(!commander.WriteFanDetectionType(6, FanDetectionType.FourPin), "out-of-range channel mode write refused");
             commander.Dispose();
 
             // Local test builds are unsigned: the signer helper must report that honestly.
@@ -422,8 +517,9 @@ namespace pCUE.RemoteProtocolTests
             public string SetAutoConnect(bool on) { AutoConnect = on; return null; }
             public string SetTachoAdjust(bool on) { TachoAdjust = on; return null; }
             public string KillIcue() { KillCount++; return null; }
+            public double? LastTolerance { get; private set; }
             public object GetHoldConfig() => new { };
-            public string SetHoldConfig(Func<string, double?> get) => null;
+            public string SetHoldConfig(Func<string, double?> get) { LastTolerance = get("tolerance"); return null; }
             public byte[] CaptureScreenshot(string window) => null;
         }
     }

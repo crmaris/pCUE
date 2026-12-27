@@ -146,77 +146,100 @@ if (-not $fan3pin) {
 
 # ---------------------------------------------------------------- Check B: descending hold + live retarget
 $fanH = if ($fan3pin) { $fan3pin } else { 1 }
+$startedHold = $false
+$phase2Ok = $false
 
-$tachRes = Invoke-Pcue -Method Post -Path '/tach/connect'
-if ($tachRes.__failed) {
-    Write-Host "tachometer connect failed - Check B needs it for feedback; skipping B." -ForegroundColor Yellow
-    Record 'B dither descend+retarget' 'SKIP' 'no tachometer available'
+if ($start.hold -and $start.hold.running) {
+    Record 'B dither descend+retarget' 'SKIP' 'an RPM hold is already running - stop it before running bench-validate'
+    Record 'D /status honesty' 'SKIP' 'did not start a hold'
 } else {
-    [void](Invoke-Pcue -Method Post -Path '/tach/assign' -Body @{ fan = $fanH })
+    $tachRes = Invoke-Pcue -Method Post -Path '/tach/connect'
+    if ($tachRes.__failed) {
+        Write-Host "tachometer connect failed - Check B needs it for feedback; skipping B." -ForegroundColor Yellow
+        Record 'B dither descend+retarget' 'SKIP' 'no tachometer available'
+        Record 'D /status honesty' 'SKIP' 'no tachometer available'
+    } else {
+        try {
+            [void](Invoke-Pcue -Method Post -Path '/tach/assign' -Body @{ fan = $fanH })
 
-    function Wait-Stable {
-        param([double]$Target, [int]$TimeoutSec, [string]$Tag = '')
-        $deadline = (Get-Date).AddSeconds($TimeoutSec)
-        $timeline = @()
-        while ((Get-Date) -lt $deadline) {
-            Start-Sleep -Seconds 2
-            $s = Invoke-Pcue -Path '/status'
-            $h = $s.hold
-            $rpm = $s.fans | Where-Object fan -eq $fanH | ForEach-Object rpm
-            $line = '{0:s}  [{1}] status={2,-11} rpm={3,5} duty={4}' -f (Get-Date), $Tag, $h.status, $rpm, $h.duty
-            $timeline += $line
-            if ($h.status -eq 'Stable' -and [Math]::Abs(($rpm ?? 0) - $Target) -le 35) {
-                return @{ ok = $true; rpm = $rpm; timeline = $timeline }
+            function Wait-Stable {
+                param([double]$Target, [int]$TimeoutSec, [string]$Tag = '')
+                $deadline = (Get-Date).AddSeconds($TimeoutSec)
+                $timeline = @()
+                while ((Get-Date) -lt $deadline) {
+                    Start-Sleep -Seconds 2
+                    $s = Invoke-Pcue -Path '/status'
+                    $h = $s.hold
+                    $rpm = $s.fans | Where-Object fan -eq $fanH | ForEach-Object rpm
+                    $line = '{0:s}  [{1}] status={2,-11} rpm={3,5} duty={4}' -f (Get-Date), $Tag, $h.status, $rpm, $h.duty
+                    $timeline += $line
+                    if ($h.status -eq 'Stable' -and [Math]::Abs(($rpm ?? 0) - $Target) -le 35) {
+                        return @{ ok = $true; rpm = $rpm; timeline = $timeline }
+                    }
+                }
+                return @{ ok = $false; rpm = $null; timeline = $timeline }
+            }
+
+            # Phase 1: converge downward-ish to TargetHigh from wherever the fan sits
+            $h1 = Invoke-Pcue -Method Post -Path '/hold/start' -Body @{ fan = $fanH; rpm = $TargetHigh }
+            if ($h1.__failed) {
+                Record 'B dither descend+retarget' 'FAIL' "hold start refused: $($h1.__body)"
+                Record 'D /status honesty' 'SKIP' 'hold did not start'
+            } else {
+                $startedHold = $true
+                $p1 = Wait-Stable -Target $TargetHigh -TimeoutSec $ConvergeTimeoutSec -Tag 'high'
+                Save-Text "B_phase1_$TargetHigh.txt" ($p1.timeline -join "`n")
+
+                # Phase 2: LIVE retarget lower while running - must drop any bracket and re-converge
+                [void](Invoke-Pcue -Method Post -Path '/hold/config' -Body @{ target = $TargetLow })
+                $p2 = Wait-Stable -Target $TargetLow -TimeoutSec $ConvergeTimeoutSec -Tag 'low'
+                Save-Text "B_phase2_$TargetLow.txt" ($p2.timeline -join "`n")
+                $phase2Ok = [bool]$p2.ok
+
+                $logText = (Invoke-Pcue -Path '/log?tail=200').lines -join "`n"
+                Save-Text 'B_log_tail.txt' $logText
+                $ditherSeen = $logText -match 'dither engaged|dithering'
+                $retargetHandled = $logText -match 'resuming steps|dither exited'
+
+                if ($p1.ok -and $p2.ok) {
+                    Record 'B dither descend+retarget' 'PASS' (
+                        "converged to {0} then re-converged to {1} after live retarget (fan {2}); dither logged={3}, bracket-drop logged={4}" -f `
+                        $TargetHigh, $TargetLow, $fanH, [bool]$ditherSeen, [bool]$retargetHandled)
+                } else {
+                    Record 'B dither descend+retarget' 'FAIL' (
+                        "phase1 ok={0} phase2 ok={1} - see B_phase*.txt timelines" -f $p1.ok, $p2.ok)
+                }
+
+                # ---------------------------------------------------------------- Check D: post-stop honesty
+                $before = Invoke-Pcue -Path '/status'
+                Save-Evidence 'D_before_stop.json' $before
+                $stopRes = Invoke-Pcue -Method Post -Path '/hold/stop'
+                if (-not $stopRes.__failed) { $startedHold = $false }
+                Start-Sleep -Seconds 1
+                $after = Invoke-Pcue -Path '/status'
+                Save-Evidence 'D_after_stop.json' $after
+
+                $h = $after.hold
+                if (-not $h.running -and $h.dutySource -eq 'tracked' -and $h.duty -ne $null -and $h.duty -ge 0 -and $h.duty -le 100) {
+                    Record 'D /status honesty' 'PASS' ("stopped; duty={0}% dutySource='tracked' (matches what the loop last applied)" -f $h.duty)
+                } else {
+                    Record 'D /status honesty' 'FAIL' ("running={0} duty={1} dutySource='{2}' - see D_after_stop.json" -f $h.running, $h.duty, $h.dutySource)
+                }
+            }
+        } finally {
+            if ($startedHold) {
+                $cleanupStop = Invoke-Pcue -Method Post -Path '/hold/stop'
+                if ($cleanupStop.__failed) { Write-Host "Warning: failed to stop hold during cleanup." -ForegroundColor Yellow }
+            }
+            # Restore original assignment (including 0 = unassigned) and connection state independently.
+            $assignRestore = Invoke-Pcue -Method Post -Path '/tach/assign' -Body @{ fan = $tachWasAssigned }
+            if ($assignRestore.__failed) { Write-Host "Warning: failed to restore tach assignment to $tachWasAssigned." -ForegroundColor Yellow }
+            if (-not $tachWasConnected) {
+                $discRestore = Invoke-Pcue -Method Post -Path '/tach/disconnect'
+                if ($discRestore.__failed) { Write-Host "Warning: failed to disconnect tachometer during cleanup." -ForegroundColor Yellow }
             }
         }
-        return @{ ok = $false; rpm = $null; timeline = $timeline }
     }
-
-    # Phase 1: converge downward-ish to TargetHigh from wherever the fan sits
-    $h1 = Invoke-Pcue -Method Post -Path '/hold/start' -Body @{ fan = $fanH; rpm = $TargetHigh }
-    if ($h1.__failed) { Record 'B dither descend+retarget' 'FAIL' "hold start refused: $($h1.__body)"; }
-    else {
-        $p1 = Wait-Stable -Target $TargetHigh -TimeoutSec $ConvergeTimeoutSec -Tag 'high'
-        Save-Text "B_phase1_$TargetHigh.txt" ($p1.timeline -join "`n")
-
-        # Phase 2: LIVE retarget lower while running - must drop any bracket and re-converge
-        [void](Invoke-Pcue -Method Post -Path '/hold/config' -Body @{ target = $TargetLow })
-        $p2 = Wait-Stable -Target $TargetLow -TimeoutSec $ConvergeTimeoutSec -Tag 'low'
-        Save-Text "B_phase2_$TargetLow.txt" ($p2.timeline -join "`n")
-
-        $logText = (Invoke-Pcue -Path '/log?tail=200').lines -join "`n"
-        Save-Text 'B_log_tail.txt' $logText
-        $ditherSeen = $logText -match 'dither engaged|dithering'
-        $retargetHandled = $logText -match 'resuming steps|dither exited'
-
-        if ($p1.ok -and $p2.ok) {
-            Record 'B dither descend+retarget' 'PASS' (
-                "converged to {0} then re-converged to {1} after live retarget (fan {2}); dither logged={3}, bracket-drop logged={4}" -f `
-                $TargetHigh, $TargetLow, $fanH, [bool]$ditherSeen, [bool]$retargetHandled)
-        } else {
-            Record 'B dither descend+retarget' 'FAIL' (
-                "phase1 ok={0} phase2 ok={1} - see B_phase*.json timelines" -f $p1.ok, $p2.ok)
-        }
-    }
-
-    # ---------------------------------------------------------------- Check D: post-stop honesty
-    $before = Invoke-Pcue -Path '/status'
-    Save-Evidence 'D_before_stop.json' $before
-    [void](Invoke-Pcue -Method Post -Path '/hold/stop')
-    Start-Sleep -Seconds 1
-    $after = Invoke-Pcue -Path '/status'
-    Save-Evidence 'D_after_stop.json' $after
-
-    $h = $after.hold
-    if (-not $h.running -and $h.dutySource -eq 'tracked' -and $h.duty -ne $null -and $h.duty -ge 0 -and $h.duty -le 100) {
-        Record 'D /status honesty' 'PASS' ("stopped; duty={0}% dutySource='tracked' (matches what the loop last applied)" -f $h.duty)
-    } else {
-        Record 'D /status honesty' 'FAIL' ("running={0} duty={1} dutySource='{2}' - see D_after_stop.json" -f $h.running, $h.duty, $h.dutySource)
-    }
-
-    # restore tach assignment
-    if ($tachWasAssigned -gt 0) { [void](Invoke-Pcue -Method Post -Path '/tach/assign' -Body @{ fan = $tachWasAssigned }) }
-    elseif (-not $tachWasConnected) { [void](Invoke-Pcue -Method Post -Path '/tach/disconnect') }
 }
 
 Record 'C restart retry' 'MANUAL' "restart the app at the bench with a fan running, then start a hold: expect the 're-read gave N%' Warn line"
@@ -242,4 +265,10 @@ try {
         }
     }
 } catch { Write-Host "(fan diff unavailable: $_)" }
-Write-Host "Held fan left at ~$TargetLow RPM (its last stable target); modes were not changed. Full final state in 99_final_status.json."
+if ($phase2Ok) {
+    Write-Host "Held fan left at ~$TargetLow RPM (its last stable target); modes were not changed. Full final state in 99_final_status.json."
+} else {
+    Write-Host "Modes were not changed. Full final state in 99_final_status.json."
+}
+if (@($results | Where-Object Verdict -eq 'FAIL').Count -gt 0) { exit 1 }
+exit 0

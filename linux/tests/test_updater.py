@@ -39,7 +39,7 @@ class Updates(unittest.TestCase):
 
     def test_archive_traversal_and_links(self):
         for name, link in [("pcue-linux-1.10.0/../../escape", False), ("/absolute", False), ("pcue-linux-1.10.0//absolute", False), ("pcue-linux-1.10.0/link", True)]:
-            with tempfile.TemporaryDirectory(dir=root / ".codex-tmp/linux") as directory:
+            with tempfile.TemporaryDirectory() as directory:
                 folder = pathlib.Path(directory)
                 archive = folder / "bad.tar.gz"
                 with tarfile.open(archive, "w:gz") as tar:
@@ -53,6 +53,29 @@ class Updates(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     updater.extract_portable(archive, folder / "output", "1.10.0")
                 self.assertFalse((folder / "output").exists())
+
+    def test_portable_dir_preserves_unrelated_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root_dir = pathlib.Path(directory)
+            dest = root_dir / "pcue-install"
+            stage = root_dir / "stage"
+            dest.mkdir()
+            stage.mkdir()
+            (dest / "pcue-linux").write_bytes(b"\x7fELF")
+            (dest / "libcoreclr.so").write_bytes(b"so")
+            (dest / "licenses").mkdir()
+            (dest / "licenses" / "Avalonia-MIT.txt").write_text("mit")
+            (stage / "pcue-linux").write_bytes(b"\x7fELF")
+            updater.verify_dedicated_portable_dir(dest, stage)
+
+            (dest / "personal-notes.txt").write_text("keep me")
+            with self.assertRaises(ValueError):
+                updater.verify_dedicated_portable_dir(dest, stage)
+            (dest / "personal-notes.txt").unlink()
+
+            (dest / "my-docs").mkdir()
+            with self.assertRaises(ValueError):
+                updater.verify_dedicated_portable_dir(dest, stage)
 
 
 if __name__ == "__main__":

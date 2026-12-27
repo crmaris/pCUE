@@ -207,7 +207,8 @@ namespace pCUE
         private async Task RunAsync(FanHoldConfig cfg, CancellationToken ct)
         {
             var samples = new Queue<double>(Math.Max(1, cfg.RpmFilterWindow));
-            int duty = Clamp(cfg.StartDuty, cfg.MinDuty, cfg.MaxDuty);
+            int startDuty = Clamp(cfg.StartDuty, cfg.MinDuty, cfg.MaxDuty);
+            int duty = CurrentDuty;
             int invalidCount = 0;
             bool everStable = false;
             Stopwatch inToleranceFor = null;
@@ -216,7 +217,7 @@ namespace pCUE
             // direction. Remember the best duty seen so we can park on it rather than oscillate.
             int lastFineDirection = 0;
             int reversals = 0;
-            int bestDuty = duty;
+            int bestDuty = startDuty;
             double bestAbsError = double.MaxValue;
 
             // Sub-1% dithering. Engaged where the loop used to park: the target sits between two
@@ -249,9 +250,10 @@ namespace pCUE
             {
                 AppLog.Info("HOLD start: target=" + cfg.TargetRpm.ToString("0") + " RPM +/-" +
                             cfg.RpmTolerance.ToString("0") + ", duty[" + cfg.MinDuty + ".." + cfg.MaxDuty +
-                            "] start=" + duty + "%, coarse=" + cfg.CoarseDutyStep + "% fine=" + cfg.FineDutyStep + "%");
+                            "] start=" + startDuty + "%, coarse=" + cfg.CoarseDutyStep + "% fine=" + cfg.FineDutyStep + "%");
                 SetStatus(FanHoldStatus.Ramping);
-                ApplyDuty(duty, ct);
+                ApplyDuty(startDuty, ct);
+                duty = startDuty;
 
                 // The fan is still turning at whatever speed it was doing before this loop began,
                 // which may be nowhere near StartDuty. Give it the same settle time a mid-run

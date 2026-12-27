@@ -174,7 +174,7 @@ namespace pCUE
         }
         void Present(CoreState state)
         {
-            foreach (var r in rows) { r.Rpm = state.Rpm[r.Channel].HasValue ? state.Rpm[r.Channel].Value.ToString() : "—"; r.HardwareSetting = state.Writable ? state.Modes[r.Channel] == 0 ? state.Powers[r.Channel] + "% fixed" : selected.Kind == "board" ? "BIOS / default" : "Firmware curve" : "Unavailable"; r.CanControl = !failedRecovery && state.Writable && state.Connected[r.Channel] && (state.Modes[r.Channel] == 0 || state.Modes[r.Channel] == 2); r.Changed(); }
+            foreach (var r in rows) { r.Rpm = state.Rpm[r.Channel].HasValue ? state.Rpm[r.Channel].Value.ToString() : "—"; r.HardwareSetting = state.Writable ? state.Modes[r.Channel] == 0 ? state.Powers[r.Channel] + "% fixed" : (selected.Kind == "link" && state.Modes[r.Channel] == 1) ? state.Powers[r.Channel] + " RPM fixed" : selected.Kind == "board" ? "BIOS / default" : "Firmware curve" : "Unavailable"; r.CanControl = !failedRecovery && state.Writable && state.Connected[r.Channel] && (state.Modes[r.Channel] == 0 || state.Modes[r.Channel] == 2 || (selected.Kind == "link" && state.Modes[r.Channel] == 1)); r.Changed(); }
             status.Text = state.Writable ? (recovery == null ? "Monitoring · " : "Managed outputs · ") + selected + " · Firmware " + state.Firmware : "Monitoring only: controller settings cannot be verified. " + state.ControlError;
             if (failedRecovery) status.Text = "Recovery required · Select Stop / restore before further control writes.";
         }

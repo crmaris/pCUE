@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
@@ -243,16 +244,17 @@ namespace pCUE
         private static string Fingerprint(PwmAcquisitionRequest request, string requestedMode)
         {
             var l = request.limits;
+            var ic = CultureInfo.InvariantCulture;
             return string.Join("|",
-                request.operationId, request.owner, request.channel.ToString(), request.leaseSeconds.ToString(),
+                request.operationId, request.owner, request.channel.ToString(ic), request.leaseSeconds.ToString(ic),
                 requestedMode,
-                l.minimumSetpoint.ToString("0"), l.maximumSetpoint.ToString("0"), l.startSetpoint.ToString("0"),
-                l.maximumStep.ToString("0"), l.maximumSlewPerSecond.ToString("0.###"),
-                l.rpmTolerance.ToString("0.###"), l.settleMilliseconds.ToString(), l.stabilityMilliseconds.ToString(),
-                l.maximumSampleAgeMilliseconds.ToString(), l.approachTimeoutSeconds.ToString(),
-                l.maximumRpm.ToString("0.###"),
-                l.kickSetpoint.HasValue ? l.kickSetpoint.Value.ToString("0") : "-",
-                l.kickMilliseconds.ToString());
+                l.minimumSetpoint.ToString("0", ic), l.maximumSetpoint.ToString("0", ic), l.startSetpoint.ToString("0", ic),
+                l.maximumStep.ToString("0", ic), l.maximumSlewPerSecond.ToString("0.###", ic),
+                l.rpmTolerance.ToString("0.###", ic), l.settleMilliseconds.ToString(ic), l.stabilityMilliseconds.ToString(ic),
+                l.maximumSampleAgeMilliseconds.ToString(ic), l.approachTimeoutSeconds.ToString(ic),
+                l.maximumRpm.ToString("0.###", ic),
+                l.kickSetpoint.HasValue ? l.kickSetpoint.Value.ToString("0", ic) : "-",
+                l.kickMilliseconds.ToString(ic));
         }
         private static bool TokenMatches(string expected, string supplied)
         {
@@ -280,7 +282,11 @@ namespace pCUE
                 throw new InvalidOperationException("Fresh selected RPM feedback from the leased session is required before changing output.");
             // A fixed-RPM to explicit-percent transition must exit the Commander's internal
             // controller first; zero duty is verified before the percent target starts.
-            if (hardwareRpmMode && !directRpm) ForceZero();
+            if (hardwareRpmMode && !directRpm)
+            {
+                try { ForceZero(); }
+                catch { Terminate("Fault", "Zero duty could not be confirmed; physical fixture attention is required."); throw; }
+            }
             confirmation = null; zeroSamples = 0; targetRpm = request.rpm; setpoint = request.setpoint;
             ResetStability(); approachAt = timestamp(); phase = "Approaching";
             if (directRpm)

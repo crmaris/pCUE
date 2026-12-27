@@ -429,6 +429,18 @@ internal static class Program
         Test("output-off failure revokes instead of acknowledging success", () => {
             using (var f = new Fixture()) { f.Lease(); f.Target(10); f.Hardware.RejectWrites=true; var result=f.Send("output-off"); Check(!result.ok && result.status.phase=="Fault" && !f.Hardware.Owned); }
         });
+        Test("failed zero transition out of hardware-rpm immediately faults in the response", () => {
+            using (var f = new Fixture()) {
+                f.LeaseRequest.limits.maximumSetpoint = 100;
+                Check(f.Lease().ok);
+                var rpmReq = f.Request(); rpmReq.rpm = 1200;
+                Check(f.Controller.ExecuteAsync("target", rpmReq).Result.ok);
+                f.Sample(500, 1200);
+                f.Hardware.RejectWrites = true;
+                var result = f.Target(40);
+                Check(!result.ok && result.status.phase == "Fault" && !f.Hardware.Owned);
+            }
+        });
         Test("blocking readback cannot authorize a post-expiry startup", () => {
             using (var f = new Fixture()) { f.Lease(); f.Hardware.OnRead=()=>Interlocked.Exchange(ref f.Clock,121000); var result=f.Target(10); Check(!result.ok && result.status.phase=="Expired" && f.Hardware.Writes.All(value=>value==0)); }
         });

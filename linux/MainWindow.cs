@@ -13,6 +13,7 @@ public sealed class MainWindow : Window
     readonly bool preview;
     readonly LinuxTarget local;
     readonly NativeSession native;
+    readonly LinuxSensors nativeSensors = new();
     readonly PcueRemoteClient remote = new();
     readonly SemaphoreSlim operations = new(1, 1);
     readonly List<OutputRow> rows = new();
@@ -38,7 +39,7 @@ public sealed class MainWindow : Window
     readonly RemoteControlServer server;
     PcueStatusSnapshot remoteSnapshot;
     CoolingUsbInfo[] inventory = Array.Empty<CoolingUsbInfo>();
-    bool remoteActive, nativeActive, allowClose;
+    bool remoteActive, nativeActive, allowClose, portableUpdatePreparing;
     DateTime nextUpdateCheck = DateTime.UtcNow.AddSeconds(30);
     string pendingRelease;
     public MainWindow(bool preview)
@@ -183,7 +184,12 @@ public sealed class MainWindow : Window
         {
             int[] desired = rows.Select(r => r.Use.IsChecked == true ? (int)(r.Value.Value ?? -1) : -1).ToArray();
             bool[] pumps = rows.Select(r => r.Role.SelectedIndex == 1).ToArray();
-            await Task.Run(() => native.Apply(desired, pumps));
+            try { await Task.Run(() => native.Apply(desired, pumps)); }
+            catch
+            {
+                if (!native.Connected) ClearLostNativeSession();
+                throw;
+            }
         }
         else foreach (var (r, i) in selected)
         {
@@ -221,31 +227,67 @@ public sealed class MainWindow : Window
     async Task StartHold()
     {
         if (nativeActive) throw new IOException("RPM hold is available on Commander PRO only.");
-        if (remoteActive) Check(await remote.StartHoldAsync(holdFan.SelectedIndex + 1, (int)(holdRpm.Value ?? 1000)));
-        else { Check(local.SetTachAssignment(holdFan.SelectedIndex + 1)); Check(await Task.Run(() => local.StartHold(holdFan.SelectedIndex + 1, (int)(holdRpm.Value ?? 1000)))); }
+        int fan = holdFan.SelectedIndex + 1;
+        int rpm = (int)(holdRpm.Value ?? 1000);
+        if (remoteActive) Check(await remote.StartHoldAsync(fan, rpm));
+        else { Check(local.SetTachAssignment(fan)); Check(await Task.Run(() => local.StartHold(fan, rpm))); }
     }
     async Task StopHold() { if (remoteActive) Check(await remote.StopHoldAsync()); else Check(local.StopHold()); }
+    void ClearLostNativeSession()
+    {
+        nativeActive = false;
+        foreach (var row in rows) { row.Rpm.Text = "—"; row.Use.IsEnabled = false; row.Use.IsChecked = false; row.Stats.Text = native.RecoveryRequired ? "Recovery required" : "Unavailable"; }
+    }
+    bool IdleForPortableUpdate => !LinuxAutoUpdate.Managed && !remoteActive && !local.IsConnected && !local.Holding && !nativeActive && !native.RecoveryRequired;
+    async Task PreparePortableUpdateAsync(string release)
+    {
+        try
+        {
+            bool ready = await LinuxAutoUpdate.PreparePortableAsync(release);
+            Dispatcher.UIThread.Post(() =>
+            {
+                portableUpdatePreparing = false;
+                if (ready && IdleForPortableUpdate) Close();
+                else if (!native.RecoveryRequired) status.Text = "Automatic update deferred; the running application remains open.";
+            });
+        }
+        catch
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                portableUpdatePreparing = false;
+                if (!native.RecoveryRequired) status.Text = "Automatic update deferred; the running application remains open.";
+            });
+        }
+    }
     async Task Poll()
     {
         if (preview || !await operations.WaitAsync(0)) return;
         try
         {
             if (remoteActive) { if (remoteSnapshot != null) ShowSnapshot(remoteSnapshot); }
-            else if (nativeActive) { var state = await Task.Run(native.Read); ShowNative(state); telemetry.Text = CpuText(new LinuxSensors().Read()); }
+            else if (nativeActive)
+            {
+                if (!native.Connected) { ClearLostNativeSession(); }
+                else { var state = await Task.Run(native.Read); if (state == null) ClearLostNativeSession(); else ShowNative(state); }
+                telemetry.Text = CpuText(nativeSensors.Read());
+            }
             else ShowSnapshot(await Task.Run(local.GetStatus));
             if (DateTime.UtcNow >= nextUpdateCheck)
             {
                 nextUpdateCheck = DateTime.UtcNow.AddMinutes(30);
                 pendingRelease = await LinuxAutoUpdate.AvailableAsync();
             }
-            if (pendingRelease != null)
+            if (pendingRelease != null && !portableUpdatePreparing)
             {
-                status.Text = "Update " + pendingRelease + " is queued for automatic installation when fan controls are idle.";
-                if (!LinuxAutoUpdate.Managed && !remoteActive && !local.IsConnected && !local.Holding && !nativeActive && !native.RecoveryRequired)
+                if (!native.RecoveryRequired)
+                    status.Text = "Update " + pendingRelease + " is queued for automatic installation when fan controls are idle.";
+                if (IdleForPortableUpdate)
                 {
-                    bool ready = await LinuxAutoUpdate.PreparePortableAsync(pendingRelease); pendingRelease = null;
-                    if (ready && !remoteActive && !local.IsConnected && !local.Holding && !nativeActive && !native.RecoveryRequired) Dispatcher.UIThread.Post(Close);
-                    else status.Text = "Automatic update deferred; the running application remains open.";
+                    string release = pendingRelease;
+                    pendingRelease = null;
+                    portableUpdatePreparing = true;
+                    _ = PreparePortableUpdateAsync(release);
                 }
             }
         }
@@ -273,7 +315,11 @@ public sealed class MainWindow : Window
             row.Name.Text = s.OutputNames?.ElementAtOrDefault(i) ?? "Output " + (i + 1);
             row.Use.IsEnabled = s.Connected[i] && s.Writable;
             if (!row.Use.IsEnabled) row.Use.IsChecked = false;
-            if (s.Connected.Length == 7 && i == 6) { row.Role.SelectedIndex = 1; row.Role.IsEnabled = false; row.Name.Text = "EXT pump"; }
+            if (s.Connected.Length == 7)
+            {
+                if (i == 0) { row.Role.SelectedIndex = 1; row.Role.IsEnabled = false; row.Name.Text = "EXT pump"; }
+                else if (s.OutputNames == null) row.Name.Text = "Fan " + i;
+            }
             row.Stats.Text = s.Powers == null ? "Unavailable" : s.Powers[i] + (s.Modes?[i] == 1 ? " RPM stored" : "% stored");
         }
     }

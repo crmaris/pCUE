@@ -31,9 +31,18 @@ public sealed class LinuxSensors
             var readings = new List<double>();
             foreach (string hw in Directory.GetDirectories(Full("sys/class/hwmon")))
             {
-                string chip = File.ReadAllText(Path.Combine(hw, "name")).Trim();
+                string chip;
+                try { chip = File.ReadAllText(Path.Combine(hw, "name")).Trim(); }
+                catch { continue; }
                 if (chip != "coretemp" && chip != "k10temp" && chip != "zenpower") continue;
-                foreach (var file in Directory.GetFiles(hw, "temp*_input")) readings.Add(double.Parse(File.ReadAllText(file).Trim(), CultureInfo.InvariantCulture) / 1000);
+                string[] files;
+                try { files = Directory.GetFiles(hw, "temp*_input"); }
+                catch { continue; }
+                foreach (var file in files)
+                {
+                    try { readings.Add(double.Parse(File.ReadAllText(file).Trim(), CultureInfo.InvariantCulture) / 1000); }
+                    catch { }
+                }
             }
             if (readings.Count > 0) result.temperature = readings.Max().ToString("0.0", CultureInfo.InvariantCulture) + " °C";
         }

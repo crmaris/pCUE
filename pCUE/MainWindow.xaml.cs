@@ -73,10 +73,12 @@ namespace pCUE
         //Guards the fan numeric<->slider mirror so a rounding asymmetry can never ping-pong.
         bool syncingFanControls;
         bool suppressSyncAlignment;
+        bool readingFanModes;
 
         // USB arrival re-enumeration for the Commander PRO (debounced; auto-connect only).
         bool commanderArrivalSubscribed;
-        int lastCommanderArrivalAttempt;
+        volatile bool autoConnectEnabled;
+        long lastCommanderArrivalTicks;
 
         // Watchdog: a pool timer that pings the UI thread. If the UI stops answering for 20 s
         // while an acquisition holds hardware, the lease is revoked (the controller parks output
@@ -91,6 +93,7 @@ namespace pCUE
         //Series indices inside the stats bank.
         const int StatCpuTemp = 0, StatCpuClock = 1, StatCpuLoad = 2;
         const int StatFanBase = 3;   // fans 0..5 -> StatFanBase+0..+5
+        readonly object cpuLatestLock = new object();
         double latestCpuTemperature;
         double latestCpuClock;
         double latestCpuLoad;
@@ -279,7 +282,9 @@ namespace pCUE
             //the iCUE services, which would be a rude thing to do unasked on every launch. It earns
             //its place on a test bench, where an auto-update restart otherwise leaves the hardware
             //disconnected until somebody walks over and clicks two buttons.
+            ShowTachSource(LocalTachSource);
             Tacho_Adjust_CheckBox.IsChecked = Properties.Settings.Default.Tacho_Adjust;
+            autoConnectEnabled = Properties.Settings.Default.Auto_Connect;
             Auto_Connect_CheckBox.IsChecked = Properties.Settings.Default.Auto_Connect;
             if (Properties.Settings.Default.Auto_Connect)
             {
@@ -289,7 +294,8 @@ namespace pCUE
                     try
                     {
                         AppLog.Info("Auto-connect: opening Commander PRO and tachometer.");
-                        if (!Corsair_Commander_Connected) Open_Corsair_Commander_Click(this, null);
+                        if (!Corsair_Commander_Connected && !TryOpenCommander(false, out string openErr) && !string.IsNullOrEmpty(openErr))
+                            AppLog.Warn("Auto-connect Commander: " + openErr);
                         if (bench_tach != null && !bench_tach.IsConnected) bench_tach.Connect();
                     }
                     catch (Exception ex)
@@ -361,24 +367,22 @@ namespace pCUE
         {
             try
             {
-                // Runs on HidSharp's notification thread: snapshot cheaply, act on the UI thread.
-                if (Corsair_Commander_Connected || AcquisitionLeased) return;
+                // Runs on HidSharp's notification thread: snapshot cheaply without blocking on UI Invoke.
+                if (Corsair_Commander_Connected || AcquisitionLeased || !autoConnectEnabled) return;
                 if (Dispatcher == null || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
-                bool auto = false;
-                try { auto = (bool)Dispatcher.Invoke(new Func<bool>(() => Auto_Connect_CheckBox.IsChecked == true)); }
-                catch { return; }
-                if (!auto) return;
-                int now = Environment.TickCount;
-                if (now - lastCommanderArrivalAttempt < 5000) return;
-                lastCommanderArrivalAttempt = now;
+                long now = Stopwatch.GetTimestamp();
+                long prev = Interlocked.Read(ref lastCommanderArrivalTicks);
+                if (prev != 0 && ((now - prev) * 1000.0 / Stopwatch.Frequency) < 5000.0) return;
+                Interlocked.Exchange(ref lastCommanderArrivalTicks, now);
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
                     try
                     {
-                        if (Corsair_Commander_Connected || AcquisitionLeased) return;
+                        if (Corsair_Commander_Connected || AcquisitionLeased || IsRemoteMode) return;
                         if (Auto_Connect_CheckBox.IsChecked != true) return;
                         AppLog.Info("USB device change: retrying Commander PRO open (auto-connect).");
-                        Open_Corsair_Commander_Click(this, null);
+                        if (!TryOpenCommander(false, out string openErr) && !string.IsNullOrEmpty(openErr))
+                            AppLog.Warn("Auto-reconnect on USB arrival: " + openErr);
                     }
                     catch (Exception ex) { AppLog.Warn("Auto-reconnect on USB arrival failed: " + ex.Message); }
                 }));
@@ -644,8 +648,14 @@ namespace pCUE
         //it needs to complete on (GetAwaiter().GetResult() deadlocked exactly this path).
         private void DisconnectCommanderPro(string statusText, System.Windows.Media.Brush statusBrush)
         {
+            StopRpmHold("Commander disconnected");   //the loop has no actuator without the device
+            Corsair_Commander_Connected = false;
+            StopFanPolling();   //cancellation only - never waits on the poll task
+
             if (AcquisitionLeased)
             {
+                // Revoke asynchronously so the UI thread never deadlocks waiting on the actor,
+                // then disconnect the Commander once the actor has released hardware ownership.
                 try
                 {
                     var revoke = acquisition.RevokeAsync("Commander disconnect requested.");
@@ -653,14 +663,17 @@ namespace pCUE
                     {
                         if (t.IsFaulted)
                             AppLog.Warn("Acquisition revoke on disconnect failed: " + t.Exception.GetBaseException().Message);
+                        try { commander.Disconnect(); }
+                        catch (Exception ex) { AppLog.Warn("Commander disconnect after revoke failed: " + ex.Message); }
                     }, TaskScheduler.Default);
                 }
                 catch (Exception ex) { AppLog.Warn("Acquisition revoke on disconnect failed: " + ex.Message); }
             }
-            StopRpmHold("Commander disconnected");   //the loop has no actuator without the device
-            Corsair_Commander_Connected = false;
-            StopFanPolling();   //cancellation only - never waits on the poll task
-            commander.Disconnect();   //nulls + closes the stream, interrupting any blocked read
+            else
+            {
+                try { commander.Disconnect(); }   //nulls + closes the stream, interrupting any blocked read
+                catch (InvalidOperationException ex) { AppLog.Warn("Commander disconnect deferred: " + ex.Message); }
+            }
 
             if (IsRemoteMode) return; //the remote target owns the visible controls for now
 
@@ -686,24 +699,28 @@ namespace pCUE
         {
             string fan_mask = commander.ReadFanMask(); //px. 011000
 
-            for (int j = 0; j < fan_mask.Length; j++)
+            readingFanModes = true;
+            try
             {
-
-                char y = fan_mask[j];
-
-                switch (y)
+                for (int j = 0; j < fan_mask.Length && j < Fan_Mode_Controls.Length; j++)
                 {
-                    case '0':
-                        Fan_Mode_Controls[j].SelectedIndex = (int)FanMask.Auto_Disconnected;
-                        break;
-                    case '1':
-                        Fan_Mode_Controls[j].SelectedIndex = (int)FanMask.ThreePin;
-                        break;
-                    case '2':
-                        Fan_Mode_Controls[j].SelectedIndex = (int)FanMask.FourPin;
-                        break;
+                    char y = fan_mask[j];
+                    int idx = -1;
+                    switch (y)
+                    {
+                        case '0': idx = (int)FanMask.Auto_Disconnected; break;
+                        case '1': idx = (int)FanMask.ThreePin; break;
+                        case '2': idx = (int)FanMask.FourPin; break;
+                    }
+                    if (idx >= 0)
+                    {
+                        Fan_Mode_Controls[j].SelectedIndex = idx;
+                        Volatile.Write(ref acquisitionFanModes[j], idx);
+                        Volatile.Write(ref fanModeWriteOk[j], true);
+                    }
                 }
             }
+            finally { readingFanModes = false; }
         }
 
         //Set the fan mode (the drop-down's SelectionChanged handler).
@@ -714,7 +731,7 @@ namespace pCUE
 
         private async void Commander_Pro_Set_Fan_Connection_Mode(object sender, SelectionChangedEventArgs e)
         {
-            if (remoteSnapshotApplying) return;
+            if (remoteSnapshotApplying || readingFanModes) return;
 
             if (IsRemoteMode)
             {
@@ -736,7 +753,7 @@ namespace pCUE
             if (Corsair_Commander_Connected != true) return;
 
             String nam = ((ComboBox)sender).Name;
-            int selected_fan = 0;
+            int selected_fan = -1;
 
             for (int i = 0; i < 6; ++i)
             {
@@ -746,7 +763,12 @@ namespace pCUE
                     break;
                 }
             }
+            if (selected_fan < 0) return;
+            ApplyLocalFanModeSelection(selected_fan);
+        }
 
+        private bool ApplyLocalFanModeSelection(int selected_fan)
+        {
             FanDetectionType type;
             switch (Fan_Mode_Controls[selected_fan].SelectedIndex)
             {
@@ -765,7 +787,7 @@ namespace pCUE
                     finally { restoringAcquisitionMode = false; }
                     SetStatus(AcquisitionBusy, UpdateAlertBrush);
                 }
-                return;
+                return false;
             }
             if (selected_fan == holdChannel) StopRpmHold("fan mode changed");
             bool modeOk = commander.WriteFanDetectionType(selected_fan, type);
@@ -776,6 +798,7 @@ namespace pCUE
                 SetStatus("● Fan " + (selected_fan + 1) + ": mode change rejected by device",
                           System.Windows.Media.Brushes.Orange);
             }
+            return modeOk;
         }
 
         //Set The Fan Speed (fixed RPM target). Returns false when the DEVICE rejected it -
@@ -818,53 +841,80 @@ namespace pCUE
 
              if (Open_Corsair_Commander.Content.ToString() == "Open")
             {
-                try
-                {
-                    //kill iCUE services because it messes with the readings
-                    Kill_iCUE_Function();
-
-                    //open the Commander PRO session (throws with an operator-readable reason)
-                    commander.Connect();
-
-                    Open_Corsair_Commander.Content = "Close";
-                    Corsair_Commander_Connected = true;
-
-                    Commander_SN.Text = commander.FirmwareVersion;
-
-                    Commander_Pro_READ_FAN_MODEs();
-
-                    //show speed at first
-                    for (int i = 0; i < 6; ++i)
-                    {
-                        uint rpm = (uint)commander.ReadFanRpm(i);
-                        Fan_Numeric_Boxes[i].Value = rpm;
-                        Fan_Slider[i].Value = rpm;
-                    }
-
-                    //start polling the fans on a background task
-                    StartFanPolling();
-                    SetStatus("● Connected", System.Windows.Media.Brushes.Lime);
-                }
-                 catch (CommanderProOpenException ex)
-                {
-                    //Same two outcomes the Open button has always reported.
-                    MessageBox.Show(ex.DeviceFound
-                        ? "Cannot open Commander Pro!"
-                        : "Cannot open Commander Pro! Is it connected?");
-                    DisconnectCommanderPro(ex.DeviceFound ? "● Wrong device" : "● Device not found",
-                                           System.Windows.Media.Brushes.Orange);
-                }
-                catch
-                {
-                    MessageBox.Show("Cannot open Commander Pro! Is it connected?");
-                    DisconnectCommanderPro("● Device not found", System.Windows.Media.Brushes.Orange);   //shared teardown + UI reset
-                }
+                TryOpenCommander(true, out _);
             }
              else if (Open_Corsair_Commander.Content.ToString() == "Close")
                     {
                         DisconnectCommanderPro("● Disconnected", System.Windows.Media.Brushes.Gainsboro);   //shared teardown + UI reset
                     }
                 }
+
+        private bool TryOpenCommander(bool showDialog, out string error)
+        {
+            error = null;
+            if (coolingControllersWindow != null)
+            {
+                error = "Close the cooling controller panel before opening Commander PRO.";
+                SetStatus(error, UpdateAlertBrush);
+                return false;
+            }
+            if (AcquisitionLeased)
+            {
+                error = AcquisitionBusy;
+                SetStatus(error, UpdateAlertBrush);
+                return false;
+            }
+
+            try
+            {
+                //kill iCUE services because it messes with the readings
+                Kill_iCUE_Function();
+
+                //open the Commander PRO session (throws with an operator-readable reason)
+                commander.Connect();
+
+                Open_Corsair_Commander.Content = "Close";
+                Corsair_Commander_Connected = true;
+
+                Commander_SN.Text = commander.FirmwareVersion;
+
+                Commander_Pro_READ_FAN_MODEs();
+
+                //show speed at first
+                for (int i = 0; i < 6; ++i)
+                {
+                    uint rpm = (uint)commander.ReadFanRpm(i);
+                    Fan_Numeric_Boxes[i].Value = rpm;
+                    Fan_Slider[i].Value = rpm;
+                }
+
+                //start polling the fans on a background task
+                StartFanPolling();
+                SetStatus("● Connected", System.Windows.Media.Brushes.Lime);
+                return true;
+            }
+            catch (CommanderProOpenException ex)
+            {
+                error = ex.Message;
+                //Same two outcomes the Open button has always reported (never pop modal dialogs for headless remote/auto callers).
+                if (showDialog)
+                {
+                    MessageBox.Show(ex.DeviceFound
+                        ? "Cannot open Commander Pro!"
+                        : "Cannot open Commander Pro! Is it connected?");
+                }
+                DisconnectCommanderPro(ex.DeviceFound ? "● Wrong device" : "● Device not found",
+                                       System.Windows.Media.Brushes.Orange);
+                return false;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                if (showDialog) MessageBox.Show("Cannot open Commander Pro! Is it connected?");
+                DisconnectCommanderPro("● Device not found", System.Windows.Media.Brushes.Orange);   //shared teardown + UI reset
+                return false;
+            }
+        }
 
         #endregion
 
@@ -950,9 +1000,12 @@ namespace pCUE
                 double clock = coreAvgClk ?? (clockCount > 0 ? clockSum / clockCount : 0.0);
                 double load = totalLoad ?? 0.0;
 
-                latestCpuTemperature = temperature;
-                latestCpuClock = clock;
-                latestCpuLoad = load;
+                lock (cpuLatestLock)
+                {
+                    latestCpuTemperature = temperature;
+                    latestCpuClock = clock;
+                    latestCpuLoad = load;
+                }
 
                 //Feed the statistics where the values are produced, then render Min/Max (or AVG).
                 stats.Add(StatCpuTemp, temperature);
@@ -1066,6 +1119,7 @@ namespace pCUE
         private sealed class RunStatSet
         {
             private const int RolloverSamples = 100000;
+            private readonly object _gate = new object();
             private readonly RunStat[] _items;
             private int _counted;
 
@@ -1078,29 +1132,40 @@ namespace pCUE
             public void Add(int series, double value)
             {
                 if (series < 0 || series >= _items.Length) return;
-                if (_counted >= RolloverSamples) Reset();
-                if (value > 0) _counted++;
-                _items[series].Add(value);
+                lock (_gate)
+                {
+                    if (_counted >= RolloverSamples) ResetNoLock();
+                    if (value > 0 && !double.IsNaN(value) && !double.IsInfinity(value)) _counted++;
+                    _items[series].Add(value);
+                }
             }
 
             public double Min(int series)
             {
-                return InRange(series) && _items[series].Min.HasValue ? _items[series].Min.Value : 0.0;
+                lock (_gate)
+                    return InRange(series) && _items[series].Min.HasValue ? _items[series].Min.Value : 0.0;
             }
 
             public double Max(int series)
             {
-                return InRange(series) && _items[series].Max.HasValue ? _items[series].Max.Value : 0.0;
+                lock (_gate)
+                    return InRange(series) && _items[series].Max.HasValue ? _items[series].Max.Value : 0.0;
             }
 
             public double Average(int series)
             {
-                return InRange(series) ? _items[series].Average : 0.0;
+                lock (_gate)
+                    return InRange(series) ? _items[series].Average : 0.0;
             }
 
             private bool InRange(int series) { return series >= 0 && series < _items.Length; }
 
             public void Reset()
+            {
+                lock (_gate) ResetNoLock();
+            }
+
+            private void ResetNoLock()
             {
                 _counted = 0;
                 foreach (RunStat s in _items) s.Reset();
@@ -1469,6 +1534,14 @@ namespace pCUE
                 int? holdDutySnapshot = holdDuty;
                 string dutySourceSnapshot = dutySource;
 
+                double cpuTempSnapshot, cpuClockSnapshot, cpuLoadSnapshot;
+                lock (cpuLatestLock)
+                {
+                    cpuTempSnapshot = latestCpuTemperature;
+                    cpuClockSnapshot = latestCpuClock;
+                    cpuLoadSnapshot = latestCpuLoad;
+                }
+
                 return new PcueStatusSnapshot
                 {
                     app = "pCUE",
@@ -1489,21 +1562,21 @@ namespace pCUE
                         monitoring = CpuDataTimer.Enabled,
                         temperatureStats = new PcueMetricStatus
                         {
-                            current = latestCpuTemperature,
+                            current = cpuTempSnapshot,
                             min = stats.Min(StatCpuTemp),
                             max = stats.Max(StatCpuTemp),
                             average = stats.Average(StatCpuTemp),
                         },
                         mhzStats = new PcueMetricStatus
                         {
-                            current = latestCpuClock,
+                            current = cpuClockSnapshot,
                             min = stats.Min(StatCpuClock),
                             max = stats.Max(StatCpuClock),
                             average = stats.Average(StatCpuClock),
                         },
                         loadStats = new PcueMetricStatus
                         {
-                            current = latestCpuLoad,
+                            current = cpuLoadSnapshot,
                             min = stats.Min(StatCpuLoad),
                             max = stats.Max(StatCpuLoad),
                             average = stats.Average(StatCpuLoad),
@@ -1601,8 +1674,16 @@ namespace pCUE
                 default: return "value must be auto | 3pin | 4pin | disconnect.";
             }
 
-            //Setting SelectedIndex raises SelectionChanged, which is what writes to the device.
-            InvokeOnUi(delegate { Fan_Mode_Controls[channel].SelectedIndex = index; });
+            //Setting SelectedIndex raises SelectionChanged when the index changes; if the UI is
+            //already on that index, apply the write explicitly so idempotent calls never read a
+            //stale fanModeWriteOk flag.
+            InvokeOnUi(delegate
+            {
+                if (Fan_Mode_Controls[channel].SelectedIndex != index)
+                    Fan_Mode_Controls[channel].SelectedIndex = index;
+                else
+                    ApplyLocalFanModeSelection(channel);
+            });
             if (!Volatile.Read(ref fanModeWriteOk[channel]))
                 return "device rejected the mode change for fan " + fan + ".";
             return null;
@@ -1833,8 +1914,15 @@ namespace pCUE
                 {
                     bool isOpen = Open_Corsair_Commander.Content.ToString() == "Close";
                     if (open == isOpen) { result = null; return; }      // already in the wanted state
-                    Open_Corsair_Commander_Click(this, null);
-                    if (open && !Corsair_Commander_Connected) result = "Could not open the Commander PRO.";
+                    if (open)
+                    {
+                        if (!TryOpenCommander(false, out string err))
+                            result = string.IsNullOrWhiteSpace(err) ? "Could not open the Commander PRO." : err;
+                    }
+                    else
+                    {
+                        DisconnectCommanderPro("● Disconnected", System.Windows.Media.Brushes.Gainsboro);
+                    }
                 }));
             }
             catch (TimeoutException) { return "UI busy; try again."; }
@@ -1988,6 +2076,7 @@ namespace pCUE
                     AVG_values.IsChecked = savedLocalAverage;
                     autostartCheckBox.IsChecked = savedLocalAutoStart;
                     Auto_Connect_CheckBox.IsChecked = savedLocalAutoConnect;
+                    autoConnectEnabled = savedLocalAutoConnect;
                     Tacho_Adjust_CheckBox.IsChecked = savedLocalTachoAdjust;
                     Tach_Fan_Assign.SelectedIndex = savedLocalTachAssignment;
                 }
@@ -2001,9 +2090,16 @@ namespace pCUE
                     Fan_array[ch * 3 + 2].Text = FormatStat(StatFanBase + ch, stats.Max(StatFanBase + ch));
                 }
                 Set_Fan_Average_Column();
-                CPU_array[0].Text = latestCpuTemperature.ToString("0.0");
-                CPU_array[3].Text = latestCpuClock.ToString("N1");
-                CPU_array[6].Text = latestCpuLoad.ToString("N1");
+                double cpuTempRestored, cpuClockRestored, cpuLoadRestored;
+                lock (cpuLatestLock)
+                {
+                    cpuTempRestored = latestCpuTemperature;
+                    cpuClockRestored = latestCpuClock;
+                    cpuLoadRestored = latestCpuLoad;
+                }
+                CPU_array[0].Text = cpuTempRestored.ToString("0.0");
+                CPU_array[3].Text = cpuClockRestored.ToString("N1");
+                CPU_array[6].Text = cpuLoadRestored.ToString("N1");
                 RenderCpuMinMaxColumns();
                 Commander_SN.Text = savedLocalCommanderFirmware ?? "";
                 Open_Corsair_Commander.Content = Corsair_Commander_Connected ? "Close" : "Open";
@@ -2463,7 +2559,8 @@ namespace pCUE
                 return;
             }
 
-            Properties.Settings.Default.Auto_Connect = Auto_Connect_CheckBox.IsChecked == true;
+            autoConnectEnabled = Auto_Connect_CheckBox.IsChecked == true;
+            Properties.Settings.Default.Auto_Connect = autoConnectEnabled;
             Properties.Settings.Default.Save();
         }
 
@@ -3090,7 +3187,7 @@ namespace pCUE
 
         private const string AutostartTaskName = "pCUE";
 
-        private void Startup(bool add)
+        private bool Startup(bool add)
         {
             // Logon scheduled task (highest privileges), NOT the HKCU Run key: Run + the
             // requireAdministrator manifest means Windows prompts for elevation on EVERY logon
@@ -3122,10 +3219,12 @@ namespace pCUE
                     catch (Exception ex) { Debug.WriteLine("pCUE: auto-start task delete: " + ex.Message); }
                     AppLog.Info("Auto-start logon task removed.");
                 }
+                return true;
             }
             catch (Exception ex)
             {
                 AppLog.Warn("Auto-start task update failed: " + ex.Message);
+                return false;
             }
         }
 
@@ -3141,6 +3240,8 @@ namespace pCUE
             using (System.Diagnostics.Process p = System.Diagnostics.Process.Start(psi))
             {
                 if (p == null) throw new InvalidOperationException("Could not start schtasks.exe.");
+                Task<string> stdOut = p.StandardOutput.ReadToEndAsync();
+                Task<string> stdErr = p.StandardError.ReadToEndAsync();
                 if (!p.WaitForExit(15000))
                 {
                     try { p.Kill(); } catch { }
@@ -3149,7 +3250,12 @@ namespace pCUE
                 if (p.ExitCode != 0)
                 {
                     string detail = "";
-                    try { detail = (p.StandardError.ReadToEnd() + " " + p.StandardOutput.ReadToEnd()).Trim(); }
+                    try
+                    {
+                        Task.WaitAll(new Task[] { stdOut, stdErr }, 2000);
+                        detail = ((stdErr.IsCompleted ? stdErr.Result : "") + " " +
+                                  (stdOut.IsCompleted ? stdOut.Result : "")).Trim();
+                    }
                     catch { }
                     throw new InvalidOperationException("schtasks.exe failed: " + detail);
                 }
@@ -3168,18 +3274,16 @@ namespace pCUE
 
             try
             {
-                if (autostartCheckBox.IsChecked == true)
+                bool want = autostartCheckBox.IsChecked == true;
+                if (!this.Startup(want))
                 {
-                    this.Startup(true);
-                    Properties.Settings.Default.AutoStart1 = true;
-                    Properties.Settings.Default.Save();
+                    remoteSnapshotApplying = true;
+                    try { autostartCheckBox.IsChecked = !want; }
+                    finally { remoteSnapshotApplying = false; }
+                    return;
                 }
-                else
-                {
-                    this.Startup(false);
-                    Properties.Settings.Default.AutoStart1 = false;
-                    Properties.Settings.Default.Save();
-                }
+                Properties.Settings.Default.AutoStart1 = want;
+                Properties.Settings.Default.Save();
             }
             catch (Exception ex)
             {

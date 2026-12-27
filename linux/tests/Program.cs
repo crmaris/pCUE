@@ -111,10 +111,12 @@ static class Tests
     {
         string folder = Path.Combine(scratch, "sensors"); Directory.CreateDirectory(Path.Combine(folder, "proc"));
         Directory.CreateDirectory(Path.Combine(folder, "sys/class/hwmon/hwmon0"));
+        Directory.CreateDirectory(Path.Combine(folder, "sys/class/hwmon/hwmon_noname"));
         File.WriteAllText(Path.Combine(folder, "proc/stat"), "cpu  100 0 100 800 0 0 0 0\n");
         File.WriteAllText(Path.Combine(folder, "proc/cpuinfo"), "cpu MHz : 4000.0\ncpu MHz : 3000.0\n");
         File.WriteAllText(Path.Combine(folder, "sys/class/hwmon/hwmon0/name"), "coretemp\n");
         File.WriteAllText(Path.Combine(folder, "sys/class/hwmon/hwmon0/temp1_input"), "48200\n");
+        File.WriteAllText(Path.Combine(folder, "sys/class/hwmon/hwmon0/temp2_input"), "not-a-number\n");
         var sensor = new LinuxSensors(folder); var first = sensor.Read();
         Check(first.temperature == "48.2 °C" && first.mhz == "3500 MHz" && first.load == "N/A", "Linux first telemetry sample");
         File.WriteAllText(Path.Combine(folder, "proc/stat"), "cpu  110 0 110 880 0 0 0 0\n");

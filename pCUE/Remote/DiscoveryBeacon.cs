@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -45,6 +46,7 @@ namespace pCUE
         private readonly System.Collections.Generic.Dictionary<string, long> _lastReplyBySender =
             new System.Collections.Generic.Dictionary<string, long>(StringComparer.Ordinal);
         private readonly object _replyGate = new object();
+        private volatile bool _isRunning;
 
         public DiscoveryBeacon(int apiPort, bool requiresToken, int port = DefaultPort)
         {
@@ -53,7 +55,7 @@ namespace pCUE
             _port = port;
         }
 
-        public bool IsRunning { get; private set; }
+        public bool IsRunning { get { return _isRunning; } private set { _isRunning = value; } }
 
         public void Start()
         {
@@ -74,6 +76,8 @@ namespace pCUE
             catch (Exception ex)
             {
                 IsRunning = false;
+                try { _udp?.Close(); } catch { }
+                _udp = null;
                 AppLog.Warn("Discovery beacon could not start: " + ex.Message);
             }
         }
@@ -99,7 +103,7 @@ namespace pCUE
                 {
                     string text = Encoding.UTF8.GetString(received.Buffer).Trim();
                     if (!text.StartsWith(Probe, StringComparison.OrdinalIgnoreCase)) continue;
-                    if (!AllowReply(received.RemoteEndPoint.ToString())) continue;
+                    if (!AllowReply(received.RemoteEndPoint.Address.ToString())) continue;
 
                     //Answer from the address the probe arrived on, so the URL we hand back is the
                     //one the caller can actually reach.
@@ -145,11 +149,12 @@ namespace pCUE
 
         private bool AllowReply(string sender)
         {
-            long now = Environment.TickCount;
+            long now = Stopwatch.GetTimestamp();
             lock (_replyGate)
             {
                 long last;
-                if (_lastReplyBySender.TryGetValue(sender, out last) && (now - last) < MinReplyIntervalMs)
+                if (_lastReplyBySender.TryGetValue(sender, out last) &&
+                    ((now - last) * 1000.0 / Stopwatch.Frequency) < MinReplyIntervalMs)
                     return false;
                 if (_lastReplyBySender.Count >= MaxTrackedSenders)
                     _lastReplyBySender.Clear();

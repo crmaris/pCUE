@@ -466,7 +466,7 @@ pCUE CLI - every command
     # Spellings from the previous version of this script. Kept because bench scripts and the
     # handover notes already use them, and silently breaking those to tidy up a command list
     # would cost more than the two lines each.
-    'debug' { Out-Result (Invoke-Api '/log/level?value=debug'); break }
+    'debug' { Out-Result (Invoke-Api '/log/level?value=debug' 'Post'); break }
     'cpu-start' { Out-Result (Invoke-Api '/cpu/start?x=1' 'Post'); break }
     'cpu-stop' { Out-Result (Invoke-Api '/cpu/stop?x=1' 'Post'); break }
     'tach-connect' { Out-Result (Invoke-Api '/tach/connect?x=1' 'Post'); break }
@@ -484,7 +484,7 @@ pCUE CLI - every command
 
     'loglevel' {
         if (-not $Rest -or $Rest.Count -eq 0) { Out-Result (Invoke-Api '/log/level'); break }
-        Out-Result (Invoke-Api "/log/level?value=$($Rest[0].ToLowerInvariant())")
+        Out-Result (Invoke-Api "/log/level?value=$($Rest[0].ToLowerInvariant())" 'Post')
         break
     }
 
