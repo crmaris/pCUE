@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Threading;
 
 namespace pCUE
 {
@@ -60,7 +61,7 @@ namespace pCUE
 
         public int LastCommandedDuty(int channel)
         {
-            return (channel >= 0 && channel < FanChannels) ? _lastCommandedDuty[channel] : -1;
+            return (channel >= 0 && channel < FanChannels) ? Volatile.Read(ref _lastCommandedDuty[channel]) : -1;
         }
 
         // ---------------------------------------------------------------- connection
@@ -126,6 +127,8 @@ namespace pCUE
                 _stream = null;
                 _acquisitionSampleSession = Guid.NewGuid().ToString("D");
                 Array.Clear(_acquisitionSampleSequences, 0, _acquisitionSampleSequences.Length);
+                for (int i = 0; i < FanChannels; i++) Volatile.Write(ref _lastCommandedDuty[i], -1);
+                FirmwareVersion = "";
                 _device = null;
             }
             if (local == null) return;
@@ -258,15 +261,15 @@ namespace pCUE
                 if (channel < 0 || channel >= FanChannels || percent < 0 || percent > 100) return false;
                 if (_stream == null) return false;
 
-                ClearOut();
+                ClearOut(); Array.Clear(_in, 0, _in.Length);
                 _out[1] = (byte)CorsairLightingProtocolConstants.WRITE_FAN_POWER;
                 _out[2] = (byte)channel;
                 _out[3] = (byte)percent;
                 _stream.Write(_out);
-                _stream.Read(_in);
+                int read = _stream.Read(_in);
 
-                bool ok = LogExchange("WRITE_FAN_POWER fan=" + (channel + 1) + " duty=" + percent + "%", 4);
-                if (ok) _lastCommandedDuty[channel] = percent;
+                bool ok = LogExchange("WRITE_FAN_POWER fan=" + (channel + 1) + " duty=" + percent + "%", 4, read);
+                if (ok) Volatile.Write(ref _lastCommandedDuty[channel], percent);
                 return ok;
         }
 
@@ -279,15 +282,17 @@ namespace pCUE
                 if (channel < 0 || channel >= FanChannels) return false;
                 if (rpm < 0 || rpm > 0xFFFF) return false;
 
-                ClearOut();
+                ClearOut(); Array.Clear(_in, 0, _in.Length);
                 _out[1] = (byte)CorsairLightingProtocolConstants.WRITE_FAN_SPEED;
                 _out[2] = (byte)channel;
                 _out[3] = (byte)(rpm >> 8);   // big endian, per the protocol
                 _out[4] = (byte)(rpm & 0xff);
                 _stream.Write(_out);
-                _stream.Read(_in);
+                int read = _stream.Read(_in);
 
-                return LogExchange("WRITE_FAN_SPEED fan=" + (channel + 1) + " rpm=" + rpm, 5);
+                bool ok = LogExchange("WRITE_FAN_SPEED fan=" + (channel + 1) + " rpm=" + rpm, 5, read);
+                if (ok) Volatile.Write(ref _lastCommandedDuty[channel], -1); // Duty now belongs to the Commander firmware.
+                return ok;
             }
         }
 
@@ -297,17 +302,18 @@ namespace pCUE
             {
                 if (_acquisitionOwner != null) return false;
                 if (_stream == null) return false;
+                if (channel < 0 || channel >= FanChannels) return false;
 
-                ClearOut();
+                ClearOut(); Array.Clear(_in, 0, _in.Length);
                 _out[1] = (byte)CorsairLightingProtocolConstants.WRITE_FAN_DETECTION_TYPE;
                 _out[2] = 0x02;   // per-protocol prefix: 0x28 = [0x02, fan, mode]
                 _out[3] = (byte)channel;
                 _out[4] = (byte)type;
                 _stream.Write(_out);
-                _stream.Read(_in);
+                int read = _stream.Read(_in);
 
                 return LogExchange("WRITE_FAN_DETECTION_TYPE fan=" + (channel + 1) +
-                                   " mode=" + (int)type, 5);
+                                   " mode=" + (int)type, 5, read);
             }
         }
 
@@ -361,7 +367,7 @@ namespace pCUE
                 _stream.Write(_out);
                 int read = _stream.Read(_in);
                 if (read < 2 || _in[1] != CorsairLightingProtocolConstants.PROTOCOL_RESPONSE_OK) return false;
-                _lastCommandedDuty[channel] = -1; // Duty now belongs to the Commander firmware.
+                Volatile.Write(ref _lastCommandedDuty[channel], -1); // Duty now belongs to the Commander firmware.
                 return true;
             }
         }
@@ -426,8 +432,16 @@ namespace pCUE
         /// with 0x00 OK / 0x01 error; pCUE discarded that byte for years, which made a rejected
         /// command look identical to a successful one.
         /// </summary>
-        private bool LogExchange(string what, int outBytes)
+        private bool LogExchange(string what, int outBytes, int inBytes)
         {
+            if (inBytes < 2)
+            {
+                AppLog.Warn(what + "  ->  " + AppLog.Hex(_out, outBytes) +
+                            "  <-  " + AppLog.Hex(_in, Math.Max(0, inBytes)) +
+                            "  [SHORT/MISSING REPLY " + inBytes + "B]");
+                return false;
+            }
+
             // _in[0] is the HID REPORT ID, not the status. HidSharp carries the report id in byte 0
             // of both directions - which is exactly why every command here is written to _out[1] -
             // so the device's payload starts at _in[1], and the status byte is the first byte of
@@ -438,7 +452,7 @@ namespace pCUE
             // Reading _in[0] compared the report id - always 0x00, always equal to
             // PROTOCOL_RESPONSE_OK - so the check could never fail and every write was reported as
             // accepted no matter what the Commander said.
-            byte status = _in.Length > 1 ? _in[1] : (byte)0xFF;
+            byte status = _in[1];
 
             // Only an explicit 0x01 is a refusal. Anything else unexpected means the framing is not
             // what is assumed here, and announcing "rejected" at a fan that is running perfectly
@@ -455,7 +469,7 @@ namespace pCUE
 
             string text = what
                         + "  ->  " + AppLog.Hex(_out, outBytes)
-                        + "  <-  " + AppLog.Hex(_in, 6)
+                        + "  <-  " + AppLog.Hex(_in, Math.Min(6, inBytes))
                         + verdict;
             if (ok && !unexpected) AppLog.Debug(text); else AppLog.Warn(text);
             return ok;

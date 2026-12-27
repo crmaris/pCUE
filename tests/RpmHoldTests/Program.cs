@@ -20,6 +20,7 @@ internal static class Program
         Check("stop before first write prevents startup kick", StopBeforeWrite);
         Check("lost signal preserves accepted duty", LostSignal);
         Check("rejected write preserves accepted duty", RejectedWrite);
+        Check("rejected initial write does not report unaccepted StartDuty", RejectedInitialWrite);
         Check("retarget leaves old resolution-limit duty", Retarget);
         Check("dither alternates and follows a new target", DitherRetarget);
         Check("feedback recovery requires fresh stabilization", FeedbackRecovery);
@@ -137,6 +138,21 @@ internal static class Program
         {
             Assert(loop.Wait(2000), "rejection did not stop loop");
             Assert(controller.Status == FanHoldStatus.Fault && controller.CurrentDuty == duty, "reported rejected duty as accepted");
+        }
+        finally { Finish(controller, loop); }
+    }
+
+    private static void RejectedInitialWrite()
+    {
+        int? lastSnapshotDuty = null;
+        var controller = new FanRpmHoldController(_ => throw new InvalidOperationException("device rejected"), () => 500, () => true);
+        controller.SnapshotUpdated += (_, s) => lastSnapshotDuty = s.Duty;
+        var loop = controller.StartAsync(Config());
+        try
+        {
+            Assert(loop.Wait(2000), "initial rejection did not stop loop");
+            Assert(controller.Status == FanHoldStatus.Fault && controller.CurrentDuty == 0 && lastSnapshotDuty == 0,
+                "reported rejected StartDuty as left on hardware: snapshot=" + lastSnapshotDuty);
         }
         finally { Finish(controller, loop); }
     }

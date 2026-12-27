@@ -1,5 +1,99 @@
 # pCUE — handover (canonical)
 
+## 2026-12-27 — Code audit reliability & correctness fixes (Windows, Linux, CLI, bench validator), 1.7.6
+
+Full codebase audit (direct inspection plus one read-only Codex `gpt-6.2-sol` pass) fixed confirmed objective
+defects across the Windows WPF app, Linux Avalonia port, remote/updater/tachometer layers, CLI and bench
+validator without changing pinned dependencies (`HidSharp 2.1.0`, `LibreHardwareMonitorLib 0.9.4`),
+`AssemblyVersion` (`1.1.0.0`), `MainWindow.xaml` layout or `shared/*` canonical revision-7 hashes.
+
+- **Windows UI & lifecycle (`pCUE/MainWindow.xaml.cs`, `App.xaml.cs`, `Diagnostics/AppLog.cs`,
+  `CoolingControllersWindow.cs`):**
+  - Initialize `Tach_Source_Combo` from saved `Tach_Source` in `Window_Loaded` (1.7.5 started with
+    `OpticalTachometer` active while showing `UT372 (USB HID)`).
+  - Chain `commander.Disconnect()` after `acquisition.RevokeAsync(...)` in `DisconnectCommanderPro` so an
+    active lease never throws an unhandled `InvalidOperationException` on the UI thread.
+  - Synchronize `RunStatSet` and `latestCpu*` across the LHM background poll task and UI thread (prevents
+    TOCTOU crashes on rollover/reset).
+  - Replace `Environment.TickCount` + blocking `Dispatcher.Invoke` in `CommanderDeviceListChanged` with
+    monotonic `Stopwatch.GetTimestamp()` and `volatile bool autoConnectEnabled`.
+  - Sync `acquisitionFanModes`/`fanModeWriteOk` during `Commander_Pro_READ_FAN_MODEs` without redundant
+    write-back on Open, and make remote `SetFanMode` work cleanly when the dropdown is already at the target
+    index.
+  - Factor `TryOpenCommander(bool showDialog, out string error)` so remote `/commander/open` and auto-connect
+    never block a headless bench with a modal `MessageBox.Show`.
+  - Drain stdout/stderr asynchronously in `RunSchtasks` and revert/skip saving `AutoStart1` when task creation
+    fails.
+  - Guard `Settings.Default.Upgrade()` behind a one-time `SettingsUpgraded` user setting so existing older
+    `user.config` files cannot overwrite current settings on every launch.
+  - Serialize `AppLog` file writes and rotation under a dedicated `FileGate` (separate from in-memory `Gate`)
+    so concurrent threads cannot corrupt `StreamWriter` buffers or race with rotation disposal.
+  - Recognize iCUE LINK stored mode `1` (fixed RPM) in `CoolingControllersWindow.Present()`.
+- **Hardware, control & tachometers (`CommanderProDevice.cs`, `FanRpmHoldController.cs`,
+  `PwmAcquisitionController.cs`, `HidTachometer.cs`):**
+  - Clear `_in` before write reads and check `_stream.Read(_in) >= 2` in `WriteFanPowerNoLock`,
+    `WriteFanSpeed` and `WriteFanDetectionType` so short/empty replies never reuse stale `_in[1] == 0x00`;
+    validate `channel` in `WriteFanDetectionType`; clear `_lastCommandedDuty[ch] = -1` on accepted
+    `WriteFanSpeed` and clear `_lastCommandedDuty`/`FirmwareVersion` on `Disconnect()`.
+  - Keep `FanRpmHoldController` local `duty` aligned with accepted writes on the initial `ApplyDuty`, so a
+    rejected/cancelled start does not report unaccepted `StartDuty`.
+  - Wrap `ForceZero()` on the `hardware-rpm` → percent transition in `PwmAcquisitionController.SetTarget`
+    with immediate `Terminate("Fault", ...)` and format `Fingerprint()` with `CultureInfo.InvariantCulture`.
+  - Route `HidTachometer` inventory/first-report diagnostics through `AppLog.Debug` (so Release Debug logging
+    matches `README.md`), reset `_readFailures`/`_reportsSinceFrame` on disconnect, and raise
+    `ConnectionChanged`/`ReadingChanged` outside locks.
+- **Remote API, client, discovery & updater (`RemoteControlServer.cs`, `PcueRemoteClient.cs`,
+  `DiscoveryBeacon.cs`, `AppUpdateService.cs`):**
+  - Use `CultureInfo.InvariantCulture` in `/hold/config` and parameter parsing (fixes 10× decimal corruption
+    on comma-decimal locales), ignore `?token=` when detecting `/hold/config` reads vs mutations, and accept
+    JSON bodies on `POST /log/level`.
+  - Add a bounded line reader (1 MiB enforced while streaming) and 15 s inactivity timeout in
+    `PcueRemoteClient` so half-open/stalled SSE streams trigger reconnect; snapshot `_http`/`_lifetime` under
+    `_sessionLock`; use per-call `JavaScriptSerializer`; null-guard `SetTachSourceAsync`; make `DiscoverAsync`
+    ignore stray packets and observe cancelled receives.
+  - Switch `DiscoveryBeacon.AllowReply` to monotonic `Stopwatch` ticks keyed by sender IP, dispose `_udp` on
+    bind failure, and mark `IsRunning` volatile.
+  - Enforce post-redirect HTTPS checks, cancellation and 1 MiB cap in `AppUpdateService.CheckAsync`, plus
+    post-redirect HTTPS and atomic temp-file verification in `DownloadVerifiedInstallerAsync`.
+- **Linux port (`linux/MainWindow.cs`, `LinuxTarget.cs`, `LinuxSensors.cs`, `update-linux.py`):**
+  - Fix Commander CORE `EXT pump` mapping from index `6` to index `0` (the real AIO/EXT pump channel) so
+    channel 0 gets the locked Pump role + 25% minimum and Fan 6 is no longer mislabelled.
+  - Capture `holdFan.SelectedIndex` and `holdRpm.Value` on the Avalonia UI thread before `Task.Run` in
+    `StartHold` (fixes `InvalidOperationException: Call from invalid thread`).
+  - Persist a `LinuxSensors` instance in `MainWindow` for native controllers (fixes permanent `"N/A"` CPU
+    load) and isolate per-hwmon/per-temp read errors in `LinuxSensors.Read()`.
+  - Move `PreparePortableAsync` outside the `operations` semaphore so buttons stay responsive during portable
+    update downloads; clear `nativeActive`/stale RPMs after a failed native write and keep pending-recovery
+    notices ahead of update notices.
+  - Capture local `channel` in `LinuxTarget.StartHold`, track accepted hold duties in `values[]`, and align
+    `hold.duty`/`dutySource` (`"loop"`/`"tracked"`/`"unknown"`) with Windows.
+  - Enforce HTTPS on manifest redirects in `update-linux.py`, refuse portable replacement of directories
+    holding unrelated user files/folders, and fix `linux/tests/test_updater.py` temp-dir creation.
+- **CLI & bench validator (`tools/pcue-cli.ps1`, `tools/bench-validate.ps1`, `scripts/Test-CliE2E.ps1`):**
+  - Send `POST` for `pcue debug` and `pcue loglevel <lvl>` (previously failed with HTTP 405 against 1.6.0+).
+  - Guard `bench-validate.ps1` against stopping an existing operator hold, wrap hold/tach cleanup in
+    `finally`, restore unassigned tach (`0`) and connection state independently, and exit 1 on any `FAIL`.
+
+Validation (local/offline, no hardware touched):
+- Python updater tests: 5/5 passed (`artifacts/validation-1.7.6/python-updater.log`).
+- Full Windows `scripts/Invoke-LocalCI.ps1 -NoPack`: passed — Debug build with unchanged 4-warning baseline,
+  release artifact guard, shared revision-7 manifest & conformance (62 CORE / 67 LINK / 158 IO / 3281
+  peripheral + recovery/panel), RPM hold & optical 28/28, acquisition 72/72, remote protocol + Authenticode +
+  stalled SSE, bench dry-run, CLI e2e 17/17, UI layout 18 + 121 zero overlaps, Sync + cooling interlocks
+  (`artifacts/validation-1.7.6/local-ci.log`).
+- Linux locked `.NET 10` (`-r linux-x64 -p:RestoreLockedMode=true -warnaserror`, lock files unchanged) +
+  native WSL execution: 0 warnings, 55/55 checks passed (`artifacts/validation-1.7.6/linux-tests.log`).
+
+One Release pack auto-bumped `AssemblyFileVersion` 1.7.5 → **1.7.6** (`AssemblyVersion` stays `1.1.0.0`):
+- `artifacts/pCUE_1.7.6_setup.exe` (unsigned, 2,686,159 bytes): SHA256 `82ECC79D91099E78FEC2A0689D84B492CA20433A889CC5899BC184B0FF4CBA2A`
+- `artifacts/pCUE_1.7.6_portable.zip` (739,809 bytes, 7 entries): SHA256 `37BE4C2FBC2152A0CA51C852D6C21D39C3CA31FF7417BDC7BC61DE8B49DD2202`
+- staged `pCUE.exe`: SHA256 `F1320D119CF6936727F605BD7EEEB7A895901DC1A288946F55EFD947CA43B063`
+- `artifacts/pcue-linux_1.7.6_amd64.deb` (43,466,758 bytes): SHA256 `8BD67099782E130C11D208F7B9B3EDA351A370E398BA586392256294E0461E5D`
+- `artifacts/pCUE_1.7.6_linux-x64.tar.gz` (43,465,239 bytes, extracted ELF reports `pCUE Linux 1.7.6`): SHA256 `40BEF36335382607321F32FA8398B213EBF81ADD13590B0925B40883CC427D66`
+
+All four sidecars verified; `artifacts/validation-1.7.6/` retains all build, test and package verification logs.
+No physical bench hardware was touched and nothing was installed locally.
+
 ## 2026-12-16 — 1.7.5 publication verified
 
 PR **#41** merged into `master` as `566be51fdfad463861f3ec3db6fdd3b068d27206` (feature `db02a23`, Cooling

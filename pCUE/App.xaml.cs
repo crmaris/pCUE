@@ -47,11 +47,19 @@ namespace pCUE
                 catch { args.Handled = false; }
             };
 
-            // Settings migration guard. AssemblyVersion is pinned at 1.1.0.0 precisely so the
-            // settings store never versions out from under the user, which makes this a no-op
-            // today - but if the pin is ever lifted, saved settings migrate instead of resetting
-            // to defaults silently. Never throws: a settings failure must not kill startup.
-            try { pCUE.Properties.Settings.Default.Upgrade(); }
+            // One-time settings migration guard. AssemblyVersion is pinned at 1.1.0.0 precisely so
+            // the settings store never versions out from under the user, but if an older version's
+            // user.config exists (or the pin is ever lifted), running Upgrade() unconditionally on
+            // every launch would overwrite current settings with the old copy. Guard with a flag.
+            try
+            {
+                if (!pCUE.Properties.Settings.Default.SettingsUpgraded)
+                {
+                    pCUE.Properties.Settings.Default.Upgrade();
+                    pCUE.Properties.Settings.Default.SettingsUpgraded = true;
+                    pCUE.Properties.Settings.Default.Save();
+                }
+            }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine("pCUE: settings upgrade failed: " + ex.Message);

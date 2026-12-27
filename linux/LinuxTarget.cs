@@ -37,7 +37,7 @@ public sealed class LinuxTarget : IRemoteControlTarget, IDisposable
         {
             if (DeviceList.Local.GetHidDevices(0x1b1c, 0x0c10).Count() != 1) throw new IOException("Exactly one Commander PRO is required. Check USB access and the udev rule.");
             commander.Connect();
-            for (int i = 0; i < 6; i++) values[i] = commander.TryReadFanPower(i) ?? 50;
+            for (int i = 0; i < 6; i++) Volatile.Write(ref values[i], commander.TryReadFanPower(i) ?? 50);
         }
         else commander.Disconnect();
     });
@@ -46,7 +46,7 @@ public sealed class LinuxTarget : IRemoteControlTarget, IDisposable
         Ready(fan);
         if (duty < 0 || duty > 100) throw new ArgumentException("Power must be a whole percentage from 0 to 100.");
         if (!commander.WriteFanPower(fan - 1, duty)) throw new IOException("Commander rejected the power command.");
-        values[fan - 1] = duty;
+        Volatile.Write(ref values[fan - 1], duty);
     });
     public string SetFanRpm(int fan, int rpm) => Command(() =>
     {
@@ -54,7 +54,7 @@ public sealed class LinuxTarget : IRemoteControlTarget, IDisposable
         if (rpm <= 100 || rpm > 10000) throw new ArgumentException("Fixed RPM must be between 101 and 10000.");
         if (commander.ReadAcquisitionDriveMode(fan - 1) != "pwm") throw new IOException("Fixed RPM requires a detected four-pin PWM fan.");
         if (!commander.WriteFanSpeed(fan - 1, rpm)) throw new IOException("Commander rejected the RPM command.");
-        values[fan - 1] = rpm;
+        Volatile.Write(ref values[fan - 1], rpm);
     });
     public string SetFanMode(int fan, string mode) => Command(() =>
     {
@@ -78,9 +78,11 @@ public sealed class LinuxTarget : IRemoteControlTarget, IDisposable
         if (rpm <= 100 || rpm > 10000) throw new ArgumentException("Choose a target from 101 to 10000 RPM.");
         if (tachFan != fan || !tach.IsConnected || !tach.ReadRpm().HasValue) throw new IOException("Connect a fresh bench tachometer and assign it to this fan before RPM hold.");
         holdFan = fan;
+        int channel = fan - 1;
         hold = new FanRpmHoldController(duty =>
         {
-            if (!commander.WriteFanPower(holdFan - 1, duty)) throw new IOException("Commander rejected the hold command.");
+            if (!commander.WriteFanPower(channel, duty)) throw new IOException("Commander rejected the hold command.");
+            Volatile.Write(ref values[channel], duty);
         }, tach.ReadRpm, () => commander.IsConnected && tach.IsConnected);
         var run = config.CopyValidated(); run.TargetRpm = rpm;
         int? power = commander.TryReadFanPower(fan - 1);
@@ -134,15 +136,19 @@ public sealed class LinuxTarget : IRemoteControlTarget, IDisposable
                 RpmUnavailable[i] = !rpm.HasValue;
                 if (rpm.HasValue) stats[i].Add(rpm.Value);
                 var mode = commander.IsConnected ? commander.ReadAcquisitionDriveMode(i) : null;
-                fans.Add(new() { fan = i + 1, rpm = (int)(rpm ?? 0), mode = mode == "pwm" ? "4pin" : mode == "dc-percent" ? "3pin" : "unknown", setpoint = values[i], min = stats[i].Min, max = stats[i].Max, average = stats[i].Average });
+                fans.Add(new() { fan = i + 1, rpm = (int)(rpm ?? 0), mode = mode == "pwm" ? "4pin" : mode == "dc-percent" ? "3pin" : "unknown", setpoint = Volatile.Read(ref values[i]), min = stats[i].Min, max = stats[i].Max, average = stats[i].Average });
             }
+            bool holding = Holding;
+            int trackedDuty = holdFan > 0 ? commander.LastCommandedDuty(holdFan - 1) : -1;
+            int? holdDuty = holding ? hold.CurrentDuty : trackedDuty >= 0 ? trackedDuty : (int?)null;
+            string dutySource = holding ? "loop" : trackedDuty >= 0 ? "tracked" : "unknown";
             return new()
             {
                 app = "pCUE", protocolVersion = 2, machine = Environment.MachineName, version = Program.Version,
                 updatedUtc = DateTime.UtcNow.ToString("O"), commander = new() { connected = commander.IsConnected, firmware = commander.FirmwareVersion },
                 fans = fans, cpu = cpuMonitoring ? sensors.Read() : new() { temperature = "N/A", mhz = "N/A", load = "N/A" },
                 tachometer = new() { connected = tach.IsConnected, rpm = tach.ReadRpm(), batteryLow = tach.BatteryLow, assignedFan = tachFan == 0 ? null : tachFan, source = PcueTachSources.Hid },
-                hold = new() { running = Holding, status = hold?.Status.ToString() ?? "Idle", fan = Holding ? holdFan : null, duty = Holding ? hold.CurrentDuty : null, dutySource = Holding ? "tracked" : "unknown" },
+                hold = new() { running = holding, status = hold?.Status.ToString() ?? "Idle", fan = holdFan > 0 ? holdFan : (int?)null, duty = holdDuty, dutySource = dutySource },
                 settings = new()
             };
         }

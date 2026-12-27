@@ -2,7 +2,9 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Text;
 using System.Threading;
@@ -108,8 +110,9 @@ namespace pCUE
         private readonly SemaphoreSlim _requestGate = new SemaphoreSlim(20, 20);
         private readonly SemaphoreSlim _streamGate = new SemaphoreSlim(4, 4);
 
+        private volatile bool _isRunning;
         public string Prefix { get; }
-        public bool IsRunning { get; private set; }
+        public bool IsRunning { get { return _isRunning; } private set { _isRunning = value; } }
 
         public RemoteControlServer(IRemoteControlTarget target, string prefix, string token)
         {
@@ -269,7 +272,9 @@ namespace pCUE
                                     new { ok = false, error = "Invalid JSON body (or body too large)." }).ConfigureAwait(false);
                                 return;
                             }
-                            bool any = body.Count > 0 || context.Request.QueryString.Count > 0;
+                            bool hasQueryConfig = context.Request.QueryString.AllKeys.Any(
+                                k => !string.Equals(k, "token", StringComparison.OrdinalIgnoreCase));
+                            bool any = body.Count > 0 || hasQueryConfig;
                             if (!any)
                             {
                                 await WriteJsonAsync(context, HttpStatusCode.OK, _target.GetHoldConfig()).ConfigureAwait(false);
@@ -291,13 +296,13 @@ namespace pCUE
                             string err = _target.SetHoldConfig(name =>
                             {
                                 if (body != null && body.TryGetValue(name, out object bv) && bv != null &&
-                                    double.TryParse(Convert.ToString(bv), System.Globalization.NumberStyles.Any,
-                                                    System.Globalization.CultureInfo.InvariantCulture, out double bd))
+                                    double.TryParse(Convert.ToString(bv, CultureInfo.InvariantCulture), NumberStyles.Any,
+                                                    CultureInfo.InvariantCulture, out double bd))
                                     return bd;
                                 string q = context.Request.QueryString[name];
                                 if (!string.IsNullOrWhiteSpace(q) &&
-                                    double.TryParse(q, System.Globalization.NumberStyles.Any,
-                                                    System.Globalization.CultureInfo.InvariantCulture, out double qd))
+                                    double.TryParse(q, NumberStyles.Any,
+                                                    CultureInfo.InvariantCulture, out double qd))
                                     return qd;
                                 return null;
                             });
@@ -385,7 +390,14 @@ namespace pCUE
 
                     case "/log/level":
                         {
-                            string want = (context.Request.QueryString["value"] ?? "").Trim();
+                            Dictionary<string, object> body = await ReadBodyAsync(context.Request).ConfigureAwait(false);
+                            if (body == null)
+                            {
+                                await WriteJsonAsync(context, HttpStatusCode.BadRequest,
+                                    new { ok = false, error = "Invalid JSON body (or body too large)." }).ConfigureAwait(false);
+                                return;
+                            }
+                            string want = ReadString(context, body, "value").Trim();
                             if (want.Length == 0)
                             {
                                 await WriteJsonAsync(context, HttpStatusCode.OK,
@@ -625,7 +637,7 @@ namespace pCUE
                     "POST /settings/*                 - average, auto-start, auto-connect, tacho-adjust",
                     "POST /system/kill-icue           - stop conflicting Corsair services",
                     "GET  /log?tail=200               - recent diagnostic log lines",
-                    "GET  /log/level?value=debug      - read or set the log level",
+                    "GET/POST /log/level[?value=debug] - read (GET) or set (POST) the log level",
                     "POST /log/clear                  - clear the in-memory log",
                     "GET  /acquisition/status          - exclusive acoustic fixture status (header token required)",
                     "POST /acquisition/lease|renew|target|freeze|output-off|release - supervised acoustic control",
@@ -720,20 +732,20 @@ namespace pCUE
         private static int ReadInt(HttpListenerContext context, Dictionary<string, object> body, string name, int fallback)
         {
             if (body != null && body.TryGetValue(name, out object v) && v != null &&
-                int.TryParse(Convert.ToString(v), out int fromBody))
+                int.TryParse(Convert.ToString(v, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out int fromBody))
                 return fromBody;
             return ReadIntQuery(context.Request, name, fallback);
         }
 
         private static int ReadIntQuery(HttpListenerRequest request, string name, int fallback)
         {
-            return int.TryParse(request.QueryString[name] ?? "", out int value) ? value : fallback;
+            return int.TryParse(request.QueryString[name] ?? "", NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) ? value : fallback;
         }
 
         private static string ReadString(HttpListenerContext context, Dictionary<string, object> body, string name)
         {
             if (body != null && body.TryGetValue(name, out object v) && v != null)
-                return Convert.ToString(v);
+                return Convert.ToString(v, CultureInfo.InvariantCulture);
             return context.Request.QueryString[name] ?? "";
         }
 
@@ -742,7 +754,7 @@ namespace pCUE
         {
             string value = ReadString(context, body, name);
             if (bool.TryParse(value, out bool parsed)) return parsed;
-            if (int.TryParse(value, out int number)) return number != 0;
+            if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int number)) return number != 0;
             return fallback;
         }
 
@@ -756,7 +768,7 @@ namespace pCUE
             {
                 foreach (object item in sequence)
                 {
-                    if (!int.TryParse(Convert.ToString(item), out int value)) return null;
+                    if (!int.TryParse(Convert.ToString(item, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out int value)) return null;
                     values.Add(value);
                 }
             }

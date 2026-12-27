@@ -146,22 +146,27 @@ namespace pCUE
         // ============================ Public API ============================
         public void Connect()
         {
+            bool notifyConnected = false;
             lock (_stateLock)
             {
+                if (_disposing) throw new ObjectDisposedException(nameof(HidTachometer));
                 _autoReconnectEnabled = false;
                 LogEnvironmentAndHidInventory();
                 EnsureChangedSubscribed();
-                ConnectNoLock(true);
+                notifyConnected = ConnectNoLock(true);
             }
+            if (notifyConnected) RaiseConnection(_connected);
         }
 
         public void Disconnect()
         {
+            bool notifyDisconnected;
             lock (_stateLock)
             {
                 _autoReconnectEnabled = false;
-                DisconnectNoLock();
+                notifyDisconnected = DisconnectNoLock();
             }
+            if (notifyDisconnected) RaiseConnection(_connected);
         }
 
         // Returns the most recent valid and fresh RPM value, or null when no trustworthy reading is
@@ -199,10 +204,10 @@ namespace pCUE
             catch (Exception ex) { Debug.WriteLine("pCUE: tach device-change subscription failed: " + ex.Message); }
         }
 
-        private void ConnectNoLock(bool throwIfMissing)
+        private bool ConnectNoLock(bool throwIfMissing)
         {
-            if (_disposing) return;
-            if (_connected && _stream != null) return;
+            if (_disposing) return false;
+            if (_connected && _stream != null) return false;
 
             DisconnectNoLock();
 
@@ -217,7 +222,7 @@ namespace pCUE
                 if (throwIfMissing)
                     throw new InvalidOperationException("Tachometer not found (VID 0x1A86 / PID 0xE008). Is it connected and powered on?");
                 Debug.WriteLine("pCUE: tach reconnect skipped; device not found.");
-                return;
+                return false;
             }
 
             HidStream stream;
@@ -227,7 +232,7 @@ namespace pCUE
                 if (throwIfMissing)
                     throw new InvalidOperationException("Tachometer was found but could not be opened (in use by another app?).");
                 Debug.WriteLine("pCUE: tach reconnect skipped; device could not be opened.");
-                return;
+                return false;
             }
 
             stream.ReadTimeout = ReadTimeoutMs;
@@ -240,9 +245,9 @@ namespace pCUE
             try { _stream.SetFeature(new byte[FeatureReportLength]); }
             catch (Exception ex) { Debug.WriteLine("pCUE: tach feature reset failed: " + ex.Message); }
 
-            Debug.WriteLine("pCUE: tachometer connected.");
-            RaiseConnection(true);
+            AppLog.Info("HID tachometer connected.");
             StartReadThread();
+            return true;
             }
             catch { DisconnectNoLock(); throw; }
             finally
@@ -251,11 +256,12 @@ namespace pCUE
             }
         }
 
-        private void DisconnectNoLock()
+        private bool DisconnectNoLock()
         {
             bool wasConnected = _connected;
             _connected = false;
             _running = false;
+            _readFailures = 0;
 
             Thread thread = _readThread;
             _readThread = null;
@@ -263,6 +269,7 @@ namespace pCUE
             lock (_rxLock)
             {
                 _hexList.Clear();
+                _reportsSinceFrame = 0;
                 _latestRpmUtc = DateTime.MinValue;
                 _latestRpm = 0;
                 _sampleTimestamp = 0;
@@ -286,10 +293,8 @@ namespace pCUE
             _ownership = null;
 
             if (wasConnected)
-            {
-                Debug.WriteLine("pCUE: tachometer disconnected.");
-                RaiseConnection(false);
-            }
+                AppLog.Info("HID tachometer disconnected.");
+            return wasConnected;
         }
 
         private void StartReadThread()
@@ -345,13 +350,23 @@ namespace pCUE
                 if (n <= 0) continue;
                 _readFailures = 0;
                 if (!firstReportLogged) { firstReportLogged = true; LogFirstReport(buffer, n); }
-                // ReadLoop already holds _rxLock; ProcessReport must not re-acquire it (Monitor is
-                // re-entrant, but the nesting hides who owns the session guard). Session check first.
+                // ReadLoop holds _rxLock only while decoding into shared fields; ReadingChanged
+                // fires outside _rxLock so a subscriber calling ReadRpm() or marshalling to UI cannot deadlock.
+                TachoReading? reading = null;
                 lock (_rxLock)
                 {
                     // A closed reader must not publish into the replacement connection's session.
                     if (!ReferenceEquals(stream, _stream) || !_connected) break;
-                    ProcessReportNoLock(buffer, n);
+                    reading = ProcessReportNoLock(buffer, n);
+                }
+                if (reading.HasValue)
+                {
+                    EventHandler<TachoReadingEventArgs> handler = ReadingChanged;
+                    if (handler != null)
+                    {
+                        try { handler(this, new TachoReadingEventArgs(reading.Value)); }
+                        catch { }
+                    }
                 }
             }
         }
@@ -359,20 +374,22 @@ namespace pCUE
         private void HandleDeviceLost(HidStream failedStream)
         {
             // Keep auto-reconnect armed; the DeviceList.Changed handler re-opens on re-insertion.
+            bool notifyDisconnected;
             lock (_stateLock)
             {
                 if (_disposing || !ReferenceEquals(failedStream, _stream)) return;
-                DisconnectNoLock();
+                notifyDisconnected = DisconnectNoLock();
             }
+            if (notifyDisconnected) RaiseConnection(_connected);
         }
 
-        private void ProcessReportNoLock(byte[] buffer, int count)
+        private TachoReading? ProcessReportNoLock(byte[] buffer, int count)
         {
-            if (!_connected) return;
+            if (!_connected) return null;
 
             try
             {
-                if (count <= SignificantByteIndex) return;
+                if (count <= SignificantByteIndex) return null;
 
                 string hex = buffer[SignificantByteIndex].ToString("x2");
                 List<string> rpmDigits = null;
@@ -390,7 +407,7 @@ namespace pCUE
                         _hexList.Clear();
                         _reportsSinceFrame = 0;
                         AppLog.Warn("Tachometer frame desync; resynchronizing.");
-                        return;
+                        return null;
                     }
 
                     if (_hexList.Count >= 50)
@@ -422,16 +439,18 @@ namespace pCUE
                 }
 
                 if (rpmDigits != null)
-                    DecodeRpm(rpmDigits);
+                    return DecodeRpm(rpmDigits);
             }
             catch (Exception ex)
             {
                 Debug.WriteLine("pCUE: tach report decode error: " + ex.Message);
             }
+            return null;
         }
 
         // Decodes the 24 half-byte tokens into an RPM value (original algorithm, verbatim).
-        private void DecodeRpm(List<string> tachoData)
+        // Signature kept for offline decoder reflection test; updates fields directly (caller holds _rxLock).
+        private TachoReading? DecodeRpm(List<string> tachoData)
         {
             List<string> bytesHex = new List<string>(12);
             List<int> bytesVal = new List<int>(12);
@@ -444,7 +463,7 @@ namespace pCUE
                     bytesVal.Add(Convert.ToInt32(bytesHex[i], 16));
                 }
             }
-            catch { return; }
+            catch { return null; }
 
             string result = "";
             for (int i = 0; i <= bytesHex.Count - 2; i++)
@@ -506,21 +525,14 @@ namespace pCUE
             if (decoded && realRpm >= 0 && realRpm < MaxRpm)
             {
                 double rounded = RoundI(realRpm, 1);
-                lock (_rxLock)
-                {
-                    _latestRpm = rounded;
-                    _latestRpmUtc = DateTime.UtcNow;
-                    _sampleTimestamp = Stopwatch.GetTimestamp();
-                    _sampleSequence++;
-                }
-
-                EventHandler<TachoReadingEventArgs> handler = ReadingChanged;
-                if (handler != null)
-                {
-                    try { handler(this, new TachoReadingEventArgs(new TachoReading(rounded, batteryLow, DateTime.UtcNow))); }
-                    catch { }
-                }
+                DateTime nowUtc = DateTime.UtcNow;
+                _latestRpm = rounded;
+                _latestRpmUtc = nowUtc;
+                _sampleTimestamp = Stopwatch.GetTimestamp();
+                _sampleSequence++;
+                return new TachoReading(rounded, batteryLow, nowUtc);
             }
+            return null;
         }
 
         // ============================ Device events ============================
@@ -531,6 +543,7 @@ namespace pCUE
             if (Interlocked.CompareExchange(ref _reconnectScanRunning, 1, 0) != 0) return;
             ThreadPool.QueueUserWorkItem(delegate
             {
+                bool? notify = null;
                 try
                 {
                     lock (_stateLock)
@@ -540,16 +553,17 @@ namespace pCUE
                         bool present = DeviceList.Local.GetHidDevices(VendorId, ProductId, null, null).Any();
                         if (_connected && !present)
                         {
-                            DisconnectNoLock(); // physically removed; stay armed for re-insertion
+                            if (DisconnectNoLock()) notify = false; // physically removed; stay armed for re-insertion
                         }
                         else if (!_connected && present)
                         {
-                            try { ConnectNoLock(false); }
+                            try { if (ConnectNoLock(false)) notify = true; }
                             catch (Exception ex) { _connected = false; Debug.WriteLine("pCUE: tach reconnect failed: " + ex.Message); }
                         }
                     }
                 }
                 finally { Interlocked.Exchange(ref _reconnectScanRunning, 0); }
+                if (notify.HasValue) RaiseConnection(_connected);
             });
         }
 
@@ -564,17 +578,18 @@ namespace pCUE
 
         // ============================ Diagnostics ============================
         // Logs a HID inventory before connecting so the target VID/PID can be confirmed present.
+        // Uses AppLog.Debug so turning on Debug log in Release builds actually records the inventory.
         private void LogEnvironmentAndHidInventory()
         {
             try
             {
-                Debug.WriteLine("pCUE: tach HID diagnostics --------------------------------------");
-                Debug.WriteLine("  OS: " + Environment.OSVersion + " (64-bit process: " + Environment.Is64BitProcess + ")");
+                AppLog.Debug("tach HID diagnostics --------------------------------------");
+                AppLog.Debug("  OS: " + Environment.OSVersion + " (64-bit process: " + Environment.Is64BitProcess + ")");
 
                 Version hidVer = null;
                 try { hidVer = typeof(HidDevice).Assembly.GetName().Version; } catch { }
-                Debug.WriteLine("  HidSharp version: " + (hidVer != null ? hidVer.ToString() : "(unknown)"));
-                Debug.WriteLine(string.Format("  Expected tachometer: VID 0x{0:X4} / PID 0x{1:X4}", VendorId, ProductId));
+                AppLog.Debug("  HidSharp version: " + (hidVer != null ? hidVer.ToString() : "(unknown)"));
+                AppLog.Debug(string.Format("  Expected tachometer: VID 0x{0:X4} / PID 0x{1:X4}", VendorId, ProductId));
 
                 int count = 0;
                 bool targetFound = false;
@@ -586,15 +601,15 @@ namespace pCUE
                     string product = SafeHid(delegate { return d.GetProductName(); });
                     bool isTarget = vid == VendorId && pid == ProductId;
                     targetFound |= isTarget;
-                    Debug.WriteLine(string.Format("  HID[{0}] VID=0x{1:X4} PID=0x{2:X4} product='{3}'{4}",
+                    AppLog.Debug(string.Format("  HID[{0}] VID=0x{1:X4} PID=0x{2:X4} product='{3}'{4}",
                         count, vid, pid, product, isTarget ? "   <-- TARGET" : ""));
                 }
-                Debug.WriteLine("  HID devices found: " + count + ". Expected VID/PID present: " + targetFound + ".");
-                Debug.WriteLine("----------------------------------------------------------------");
+                AppLog.Debug("  HID devices found: " + count + ". Expected VID/PID present: " + targetFound + ".");
+                AppLog.Debug("----------------------------------------------------------------");
             }
             catch (Exception ex)
             {
-                Debug.WriteLine("pCUE: tach HID diagnostics enumeration failed: " + ex.Message);
+                AppLog.Debug("tach HID diagnostics enumeration failed: " + ex.Message);
             }
         }
 
@@ -605,7 +620,7 @@ namespace pCUE
             {
                 int show = Math.Min(count, 12);
                 string hex = string.Join(" ", buffer.Take(show).Select(b => b.ToString("x2")));
-                Debug.WriteLine(string.Format("pCUE: tach first report ({0} bytes): {1}{2} (significant byte index {3} = 0x{4:x2})",
+                AppLog.Debug(string.Format("tach first report ({0} bytes): {1}{2} (significant byte index {3} = 0x{4:x2})",
                     count, hex, count > show ? " ..." : "", SignificantByteIndex, buffer[Math.Min(SignificantByteIndex, count - 1)]));
             }
             catch { }

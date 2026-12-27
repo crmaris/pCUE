@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Threading;
 
 namespace pCUE
 {
@@ -30,9 +31,10 @@ namespace pCUE
         private static long _bytesSinceSizeCheck;
 
         private static readonly object Gate = new object();
+        private static readonly object FileGate = new object();
         private static readonly Queue<string> Lines = new Queue<string>(MaxLines);
         private static string _filePath;
-        private static bool _toFile;
+        private static volatile bool _toFile;
         //Kept open so a chatty Debug level costs one buffered write per line instead of an
         //open/append/close cycle (the old File.AppendAllText-per-line did real I/O each call).
         private static StreamWriter _fileWriter;
@@ -41,13 +43,13 @@ namespace pCUE
         private static volatile LogLevel _level = LogLevel.Info;
         public static LogLevel Level { get { return _level; } set { _level = value; } }
 
-        public static string FilePath { get { lock (Gate) return _filePath; } }
-        public static bool FileEnabled { get { lock (Gate) return _toFile; } }
+        public static string FilePath { get { lock (FileGate) return _filePath; } }
+        public static bool FileEnabled { get { return _toFile; } }
 
         /// <summary>Starts mirroring to %LOCALAPPDATA%\pCUE\logs\pcue_&lt;stamp&gt;.log.</summary>
         public static void EnableFile()
         {
-            lock (Gate)
+            lock (FileGate)
             {
                 if (_toFile) return;
                 try
@@ -60,6 +62,7 @@ namespace pCUE
                         "pcue_" + DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + ".log");
                     _fileWriter = new StreamWriter(_filePath, append: true, Encoding.UTF8) { AutoFlush = true };
                     _fileWriter.WriteLine("pCUE log started " + DateTime.Now);
+                    _bytesSinceSizeCheck = 0;
                     _toFile = true;
                 }
                 catch (Exception ex)
@@ -84,35 +87,32 @@ namespace pCUE
                         + "  " + level.ToString().ToUpperInvariant().PadRight(5)
                         + "  " + (message ?? "");
 
-            StreamWriter writer;
             lock (Gate)
             {
                 Lines.Enqueue(line);
                 while (Lines.Count > MaxLines) Lines.Dequeue();
-                writer = _toFile ? _fileWriter : null;
-                if (writer != null)
-                {
-                    _bytesSinceSizeCheck += line.Length + 2;
-                    if (_bytesSinceSizeCheck >= SizeCheckIntervalBytes)
-                    {
-                        _bytesSinceSizeCheck = 0;
-                        CheckRotationNoLock();
-                        writer = _toFile ? _fileWriter : null;
-                    }
-                }
             }
 
-            // File I/O outside the global lock: a slow/full disk must not stall the poll,
-            // HID, hold or HTTP threads that share Gate. A genuine failure disables the mirror;
-            // a writer swapped by rotation is simply stale (the line is already buffered).
-            if (writer != null)
+            // File I/O uses a separate FileGate: never stalls Gate (in-memory Tail/Clear), while
+            // serializing StreamWriter writes and log rotation so concurrent threads cannot
+            // corrupt StreamWriter buffers or write into a disposed writer.
+            if (_toFile)
             {
-                try { writer.WriteLine(line); }
-                catch
+                lock (FileGate)
                 {
-                    lock (Gate)
+                    if (_toFile && _fileWriter != null)
                     {
-                        if (ReferenceEquals(writer, _fileWriter))
+                        try
+                        {
+                            _bytesSinceSizeCheck += line.Length + 2;
+                            if (_bytesSinceSizeCheck >= SizeCheckIntervalBytes)
+                            {
+                                _bytesSinceSizeCheck = 0;
+                                CheckRotationNoLock();
+                            }
+                            if (_toFile && _fileWriter != null) _fileWriter.WriteLine(line);
+                        }
+                        catch
                         {
                             _toFile = false;
                             TryCloseWriterNoLock();
@@ -130,7 +130,7 @@ namespace pCUE
             _fileWriter = null;
         }
 
-        // Call with Gate held. Rolls the file to "<path>.1" when it exceeds the cap.
+        // Call with FileGate held. Rolls the file to "<path>.1" when it exceeds the cap.
         private static void CheckRotationNoLock()
         {
             try

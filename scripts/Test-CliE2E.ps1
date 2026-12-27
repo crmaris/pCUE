@@ -61,7 +61,11 @@ try {
                             '"hold":{"running":false,"status":"Idle","fan":null,"duty":null,"dutySource":"unknown"},' +
                             '"cpu":{"monitoring":false,"temperature":0,"mhz":0,"load":0}}'
                     }
-                    '/log/level' { $body = '{"level":"Info"}' }
+                    '/log/level' {
+                        $want = $req.QueryString['value']
+                        if ($want -and $req.HttpMethod -ne 'POST') { $resp.StatusCode = 405; $body = '{"error":"POST required."}' }
+                        else { $body = '{"ok":true,"level":"Info"}' }
+                    }
                     '/fan/duty' {
                         if ($req.HttpMethod -ne 'POST') { $resp.StatusCode = 405; $body = '{"error":"POST required."}' }
                         else { $body = '{"ok":true}' }
@@ -120,6 +124,8 @@ try {
     Check-Cli 'info lists endpoints' (@('info') + $srv + @('-Token', $Token)) 0 'protocolVersion'
     Check-Cli 'duty write ok' (@('duty', '2', '45') + $srv + @('-Token', $Token)) 0 'ok'
     Check-Cli 'loglevel reads' (@('loglevel') + $srv + @('-Token', $Token)) 0 ''
+    Check-Cli 'loglevel write uses POST' (@('loglevel', 'debug') + $srv + @('-Token', $Token)) 0 'ok'
+    Check-Cli 'debug alias uses POST' (@('debug') + $srv + @('-Token', $Token)) 0 'ok'
     Check-Cli 'tach source write ok' (@('tach', 'source', 'optical') + $srv + @('-Token', $Token)) 0 'ok'
     Check-Cli 'status from an older pCUE shows the HID meter' (@('status') + $srv + @('-Token', $Token)) 0 'ut372 not connected'
     $shot = Join-Path ([System.IO.Path]::GetTempPath()) 'pcue-e2e-shot.png'

@@ -21,23 +21,29 @@ namespace pCUE
     public sealed class PcueRemoteClient : IDisposable
     {
         public const int MinimumProtocolVersion = 2;
+        private const int MaxStreamLineBytes = 1024 * 1024;
         private static readonly TimeSpan CommandTimeout = TimeSpan.FromSeconds(7);
         private static readonly int[] ReconnectDelaysMs = { 1000, 2000, 5000, 10000 };
 
-        private readonly JavaScriptSerializer _serializer = new JavaScriptSerializer();
+        // Server streams every 500 ms; if a half-open TCP link delivers nothing for this long,
+        // tear it down and enter the reconnect loop so frozen readings cannot look live forever.
+        public int StreamInactivityTimeoutMs { get; set; } = 15000;
+
+        private readonly object _sessionLock = new object();
         private readonly SemaphoreSlim _commandGate = new SemaphoreSlim(1, 1);
         private HttpClient _http;
         private CancellationTokenSource _lifetime;
         private Task _streamWorker;
         private Uri _baseUri;
         private string _token = "";
-        private bool _disposed;
+        private volatile bool _isConnected;
+        private volatile bool _disposed;
 
         public event EventHandler<PcueStatusSnapshot> SnapshotReceived;
         public event EventHandler<PcueRemoteConnectionEventArgs> ConnectionChanged;
 
-        public bool IsConnected { get; private set; }
-        public string Endpoint { get { return _baseUri == null ? "" : _baseUri.ToString().TrimEnd('/'); } }
+        public bool IsConnected { get { return _isConnected; } private set { _isConnected = value; } }
+        public string Endpoint { get { lock (_sessionLock) return _baseUri == null ? "" : _baseUri.ToString().TrimEnd('/'); } }
         public DateTime LastSnapshotUtc { get; private set; } = DateTime.MinValue;
 
         public async Task<PcueStatusSnapshot> ConnectAsync(string host, int port, string token)
@@ -45,15 +51,22 @@ namespace pCUE
             ThrowIfDisposed();
             Disconnect();
 
-            _baseUri = BuildBaseUri(host, port);
-            _token = token ?? "";
-            _http = new HttpClient { BaseAddress = _baseUri, Timeout = Timeout.InfiniteTimeSpan };
-            _lifetime = new CancellationTokenSource();
+            Uri baseUri = BuildBaseUri(host, port);
+            string authToken = token ?? "";
+            var http = new HttpClient { BaseAddress = baseUri, Timeout = Timeout.InfiniteTimeSpan };
+            var lifetime = new CancellationTokenSource();
+            lock (_sessionLock)
+            {
+                _baseUri = baseUri;
+                _token = authToken;
+                _http = http;
+                _lifetime = lifetime;
+            }
 
             PcueStatusSnapshot first;
             try
             {
-                first = await GetStatusAsync(_lifetime.Token).ConfigureAwait(false);
+                first = await GetStatusAsync(http, authToken, lifetime.Token).ConfigureAwait(false);
                 ValidateSnapshot(first);
             }
             catch
@@ -64,18 +77,27 @@ namespace pCUE
 
             SetConnected(true, "Connected to " + first.machine + " (pCUE " + first.version + ")");
             Publish(first);
-            CancellationToken streamToken = _lifetime.Token;
-            _streamWorker = Task.Run(() => StreamWithReconnectAsync(streamToken));
+            CancellationToken streamToken = lifetime.Token;
+            Task worker = Task.Run(() => StreamWithReconnectAsync(http, authToken, streamToken));
+            lock (_sessionLock)
+            {
+                if (ReferenceEquals(_lifetime, lifetime)) _streamWorker = worker;
+            }
             return first;
         }
 
         public void Disconnect()
         {
-            CancellationTokenSource lifetime = _lifetime;
-            HttpClient http = _http;
-            _lifetime = null;
-            _streamWorker = null;
-            _http = null;
+            CancellationTokenSource lifetime;
+            HttpClient http;
+            lock (_sessionLock)
+            {
+                lifetime = _lifetime;
+                http = _http;
+                _lifetime = null;
+                _streamWorker = null;
+                _http = null;
+            }
 
             try { lifetime?.Cancel(); } catch { }
             try { http?.CancelPendingRequests(); } catch { }
@@ -113,7 +135,7 @@ namespace pCUE
             PostAsync("tach/assign?fan=" + fan, null);
 
         public Task<PcueApiActionResponse> SetTachSourceAsync(string source) =>
-            PostAsync("tach/source?value=" + Uri.EscapeDataString(source), null);
+            PostAsync("tach/source?value=" + Uri.EscapeDataString(source ?? ""), null);
 
         public Task<PcueApiActionResponse> StopHoldAsync() => PostAsync("hold/stop", null);
         public Task<PcueApiActionResponse> ResetStatsAsync() => PostAsync("reset", null);
@@ -150,26 +172,40 @@ namespace pCUE
             await udp.SendAsync(probe, probe.Length,
                 new IPEndPoint(IPAddress.Broadcast, DiscoveryBeacon.DefaultPort)).ConfigureAwait(false);
 
-            Task<UdpReceiveResult> receive = udp.ReceiveAsync();
-            Task timeout = Task.Delay(Math.Max(250, timeoutMs));
-            Task completed = await Task.WhenAny(receive, timeout).ConfigureAwait(false);
-            if (completed != receive) return null;
+            var deadline = DateTime.UtcNow.AddMilliseconds(Math.Max(250, timeoutMs));
+            var serializer = new JavaScriptSerializer();
+            while (true)
+            {
+                int remaining = (int)(deadline - DateTime.UtcNow).TotalMilliseconds;
+                if (remaining <= 0) return null;
 
-            string json = Encoding.UTF8.GetString(receive.Result.Buffer);
-            PcueDiscoveryResult result = _serializer.Deserialize<PcueDiscoveryResult>(json);
-            return result != null && string.Equals(result.app, "pCUE", StringComparison.OrdinalIgnoreCase)
-                ? result
-                : null;
+                Task<UdpReceiveResult> receive = udp.ReceiveAsync();
+                Task completed = await Task.WhenAny(receive, Task.Delay(remaining)).ConfigureAwait(false);
+                if (completed != receive)
+                {
+                    _ = receive.ContinueWith(t => { var _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                    return null;
+                }
+
+                try
+                {
+                    string json = Encoding.UTF8.GetString(receive.Result.Buffer);
+                    PcueDiscoveryResult result = serializer.Deserialize<PcueDiscoveryResult>(json);
+                    if (result != null && string.Equals(result.app, "pCUE", StringComparison.OrdinalIgnoreCase))
+                        return result;
+                }
+                catch { /* ignore unrelated UDP packets on the LAN */ }
+            }
         }
 
-        private async Task StreamWithReconnectAsync(CancellationToken token)
+        private async Task StreamWithReconnectAsync(HttpClient http, string authToken, CancellationToken token)
         {
             int failures = 0;
             while (!token.IsCancellationRequested)
             {
                 try
                 {
-                    await ConsumeStreamAsync(token).ConfigureAwait(false);
+                    await ConsumeStreamAsync(http, authToken, token).ConfigureAwait(false);
                     if (!token.IsCancellationRequested) throw new IOException("Remote status stream ended.");
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
@@ -186,7 +222,7 @@ namespace pCUE
 
                     try
                     {
-                        PcueStatusSnapshot recovered = await GetStatusAsync(token).ConfigureAwait(false);
+                        PcueStatusSnapshot recovered = await GetStatusAsync(http, authToken, token).ConfigureAwait(false);
                         ValidateSnapshot(recovered);
                         failures = 0;
                         SetConnected(true, "Reconnected to " + recovered.machine);
@@ -198,65 +234,146 @@ namespace pCUE
             }
         }
 
-        private async Task ConsumeStreamAsync(CancellationToken token)
+        private async Task ConsumeStreamAsync(HttpClient http, string authToken, CancellationToken token)
         {
-            using HttpRequestMessage request = CreateRequest(HttpMethod.Get, "stream?interval=500");
-            using HttpResponseMessage response = await _http
-                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+            int readTimeoutMs = Math.Max(1000, StreamInactivityTimeoutMs);
+            using var headerTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            headerTimeout.CancelAfter(Math.Max(readTimeoutMs, (int)CommandTimeout.TotalMilliseconds));
+            using HttpRequestMessage request = CreateRequest(HttpMethod.Get, "stream?interval=500", authToken);
+            using HttpResponseMessage response = await http
+                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, headerTimeout.Token).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
                 throw await CreateHttpErrorAsync(response).ConfigureAwait(false);
 
             using Stream stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
-            using var reader = new StreamReader(stream, Encoding.UTF8);
+            var reader = new BoundedLineReader(stream, MaxStreamLineBytes);
+            var serializer = new JavaScriptSerializer();
             while (!token.IsCancellationRequested)
             {
-                string line = await reader.ReadLineAsync().ConfigureAwait(false);
+                string line = await reader.ReadLineAsync(readTimeoutMs, token).ConfigureAwait(false);
                 if (line == null) break;
-                // A hostile server could send an unbounded line; cap at 1 MB to bound memory.
-                if (line.Length > 1024 * 1024) throw new InvalidOperationException("Status stream line too large.");
                 if (!line.StartsWith("data: ", StringComparison.Ordinal)) continue;
 
-                PcueStatusSnapshot snapshot = _serializer.Deserialize<PcueStatusSnapshot>(line.Substring(6));
+                PcueStatusSnapshot snapshot = serializer.Deserialize<PcueStatusSnapshot>(line.Substring(6));
                 ValidateSnapshot(snapshot);
                 if (!IsConnected) SetConnected(true, "Connected");
                 Publish(snapshot);
             }
         }
 
-        private async Task<PcueStatusSnapshot> GetStatusAsync(CancellationToken outerToken)
+        private sealed class BoundedLineReader
+        {
+            private readonly Stream _stream;
+            private readonly int _maxBytes;
+            private readonly byte[] _buffer = new byte[4096];
+            private int _pos;
+            private int _len;
+
+            public BoundedLineReader(Stream stream, int maxBytes)
+            {
+                _stream = stream;
+                _maxBytes = maxBytes;
+            }
+
+            public async Task<string> ReadLineAsync(int timeoutMs, CancellationToken token)
+            {
+                using var line = new MemoryStream();
+                while (true)
+                {
+                    if (_pos >= _len)
+                    {
+                        _pos = 0;
+                        _len = await ReadChunkAsync(timeoutMs, token).ConfigureAwait(false);
+                        if (_len == 0)
+                            return line.Length > 0 ? DecodeLine(line) : null;
+                    }
+
+                    int start = _pos;
+                    while (_pos < _len && _buffer[_pos] != (byte)'\n') _pos++;
+                    int take = _pos - start;
+                    if (line.Length + take > _maxBytes)
+                        throw new InvalidOperationException("Status stream line too large.");
+                    if (take > 0) line.Write(_buffer, start, take);
+
+                    if (_pos < _len && _buffer[_pos] == (byte)'\n')
+                    {
+                        _pos++;
+                        return DecodeLine(line);
+                    }
+                }
+            }
+
+            private async Task<int> ReadChunkAsync(int timeoutMs, CancellationToken token)
+            {
+                Task<int> readTask = _stream.ReadAsync(_buffer, 0, _buffer.Length, token);
+                using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                Task delayTask = Task.Delay(timeoutMs, delayCts.Token);
+                Task completed = await Task.WhenAny(readTask, delayTask).ConfigureAwait(false);
+                if (completed == readTask)
+                {
+                    delayCts.Cancel();
+                    return await readTask.ConfigureAwait(false);
+                }
+
+                _ = readTask.ContinueWith(t => { var _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                try { _stream.Dispose(); } catch { }
+                token.ThrowIfCancellationRequested();
+                throw new TimeoutException("Remote status stream stalled.");
+            }
+
+            private static string DecodeLine(MemoryStream line)
+            {
+                byte[] bytes = line.ToArray();
+                int count = bytes.Length;
+                if (count > 0 && bytes[count - 1] == (byte)'\r') count--;
+                return Encoding.UTF8.GetString(bytes, 0, count);
+            }
+        }
+
+        private static async Task<PcueStatusSnapshot> GetStatusAsync(HttpClient http, string authToken, CancellationToken outerToken)
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(outerToken);
             timeout.CancelAfter(CommandTimeout);
-            using HttpRequestMessage request = CreateRequest(HttpMethod.Get, "status");
-            using HttpResponseMessage response = await _http.SendAsync(request, timeout.Token).ConfigureAwait(false);
+            using HttpRequestMessage request = CreateRequest(HttpMethod.Get, "status", authToken);
+            using HttpResponseMessage response = await http.SendAsync(request, timeout.Token).ConfigureAwait(false);
             string json = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
                 throw CreateHttpError(response.StatusCode, json);
-            return _serializer.Deserialize<PcueStatusSnapshot>(json);
+            return new JavaScriptSerializer().Deserialize<PcueStatusSnapshot>(json);
         }
 
         private async Task<PcueApiActionResponse> PostAsync(string path, object body)
         {
             ThrowIfDisposed();
-            if (_http == null || _lifetime == null || !IsConnected)
-                return new PcueApiActionResponse { ok = false, error = "Remote pCUE is not connected." };
-
             await _commandGate.WaitAsync().ConfigureAwait(false);
             try
             {
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+                HttpClient http;
+                CancellationTokenSource lifetime;
+                string authToken;
+                lock (_sessionLock)
+                {
+                    http = _http;
+                    lifetime = _lifetime;
+                    authToken = _token;
+                }
+                if (http == null || lifetime == null || !IsConnected)
+                    return new PcueApiActionResponse { ok = false, error = "Remote pCUE is not connected." };
+
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                 timeout.CancelAfter(CommandTimeout);
-                using HttpRequestMessage request = CreateRequest(HttpMethod.Post, path);
+                using HttpRequestMessage request = CreateRequest(HttpMethod.Post, path, authToken);
+                var serializer = new JavaScriptSerializer();
                 if (body != null)
                 {
-                    string json = _serializer.Serialize(body);
+                    string json = serializer.Serialize(body);
                     request.Content = new StringContent(json, Encoding.UTF8, "application/json");
                 }
 
-                using HttpResponseMessage response = await _http.SendAsync(request, timeout.Token).ConfigureAwait(false);
+                using HttpResponseMessage response = await http.SendAsync(request, timeout.Token).ConfigureAwait(false);
                 string text = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
                 PcueApiActionResponse result;
-                try { result = _serializer.Deserialize<PcueApiActionResponse>(text); }
+                try { result = serializer.Deserialize<PcueApiActionResponse>(text); }
                 catch { result = null; }
                 if (result == null) result = new PcueApiActionResponse();
                 if (!response.IsSuccessStatusCode)
@@ -272,14 +389,14 @@ namespace pCUE
             {
                 return new PcueApiActionResponse { ok = false, error = ex.Message };
             }
-            finally { _commandGate.Release(); }
+            finally { try { _commandGate.Release(); } catch (ObjectDisposedException) { } }
         }
 
-        private HttpRequestMessage CreateRequest(HttpMethod method, string relative)
+        private static HttpRequestMessage CreateRequest(HttpMethod method, string relative, string authToken)
         {
             var request = new HttpRequestMessage(method, relative);
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-            if (!string.IsNullOrEmpty(_token)) request.Headers.Add("X-pCUE-Token", _token);
+            if (!string.IsNullOrEmpty(authToken)) request.Headers.Add("X-pCUE-Token", authToken);
             return request;
         }
 

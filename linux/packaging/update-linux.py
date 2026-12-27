@@ -92,12 +92,38 @@ def extract_portable(archive, destination, release_version):
 def fetch_entry(installed):
     request = urllib.request.Request(MANIFEST, headers={"User-Agent": "pCUE-Linux-Updater", "Cache-Control": "no-cache"})
     with urllib.request.urlopen(request, timeout=20) as response:
-        if urllib.parse.urlsplit(response.url).netloc != "raw.githubusercontent.com":
+        final = urllib.parse.urlsplit(response.url)
+        if final.scheme != "https" or final.netloc != "raw.githubusercontent.com":
             raise ValueError("Unapproved manifest redirect")
         raw = response.read(1024 * 1024 + 1)
         if len(raw) > 1024 * 1024:
             raise ValueError("Manifest exceeds limit")
     return release_entry(json.loads(raw), installed)
+
+
+def verify_dedicated_portable_dir(destination, stage):
+    """Refuse to replace a directory that holds unrelated user files or folders."""
+    home = pathlib.Path.home().resolve()
+    if destination == destination.parent or destination == home:
+        raise PermissionError("Refusing to replace a shared or home directory during portable update")
+    staged_entries = {p.relative_to(stage).as_posix() for p in stage.rglob("*") if p.is_file()}
+    allowed_runtime_suffixes = (".dll", ".so", ".json", ".pdb")
+    for item in destination.rglob("*"):
+        rel = item.relative_to(destination).as_posix()
+        if item.is_dir():
+            if rel != "licenses":
+                raise ValueError(f"Unrelated folder '{rel}' in portable directory; update deferred to avoid data loss")
+            continue
+        if rel in staged_entries:
+            continue
+        if rel.startswith("licenses/"):
+            continue
+        name = item.name
+        if name in {"pcue-linux", "createdump", "LINUX.md", "LICENSE", "THIRD-PARTY.md", "70-pcue-linux.rules", "update-linux.py"}:
+            continue
+        if name.endswith(allowed_runtime_suffixes) or ".so." in name:
+            continue
+        raise ValueError(f"Unrelated file '{rel}' in portable directory; update deferred to avoid data loss")
 
 
 def update_deb():
@@ -146,6 +172,7 @@ def update_portable(destination, installed, parent_pid, expected_release=None, r
         reported = subprocess.check_output([str(stage / "pcue-linux"), "--version"], text=True, timeout=15).strip()
         if reported != "pCUE Linux " + entry["version"]:
             raise ValueError("Staged executable version differs from the release")
+        verify_dedicated_portable_dir(destination, stage)
         if ready:
             ready.write_text("verified", encoding="ascii")
         # The GUI stops and releases hardware before exiting. Never kill it here.

@@ -44,5 +44,8 @@
     <Setting Name="Remote_Client_Port" Type="System.Int32" Scope="User">
       <Value Profile="(Default)">5056</Value>
     </Setting>
+    <Setting Name="SettingsUpgraded" Type="System.Boolean" Scope="User">
+      <Value Profile="(Default)">False</Value>
+    </Setting>
   </Settings>
 </SettingsFile>
