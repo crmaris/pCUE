@@ -1,5 +1,20 @@
 # pCUE — handover (canonical)
 
+## 2026-12-27 — 1.7.6 publication verified
+
+PR **#43** merged into `master` as `b02b7c9a930471ed94d157a97ca34776d0737b2b` (feature `348645e`). Public tag
+**v1.7.6** points there: https://github.com/crmaris/pCUE/releases/tag/v1.7.6 , with all eight assets (Windows
+setup + portable ZIP, Linux `.deb` + portable `.tar.gz`, and all four `.sha256` sidecars). Anonymous downloads
+re-hashed byte-identical to local hashes:
+- `pCUE_1.7.6_setup.exe`: `82ECC79D91099E78FEC2A0689D84B492CA20433A889CC5899BC184B0FF4CBA2A`
+- `pcue-linux_1.7.6_amd64.deb`: `8BD67099782E130C11D208F7B9B3EDA351A370E398BA586392256294E0461E5D`
+- `pCUE_1.7.6_linux-x64.tar.gz`: `40BEF36335382607321F32FA8398B213EBF81ADD13590B0925B40883CC427D66`
+
+Update feed: `crmaris/powenetics-updates` PR **#24** merged as `42290e19b8418bc5951217ae9c4fdea999e657b7`;
+both `apps.pcue` and `apps.pcue-linux` serve `1.7.6` with matching URLs and SHA-256 digests, and every other
+entry is unchanged. Verified anonymously against the commit-pinned `components.json` and parsed with
+`linux/packaging/update-linux.py`. Nothing was installed locally and no physical hardware was touched.
+
 ## 2026-12-27 — Code audit reliability & correctness fixes (Windows, Linux, CLI, bench validator), 1.7.6
 
 Full codebase audit (direct inspection plus one read-only Codex `gpt-6.2-sol` pass) fixed confirmed objective
